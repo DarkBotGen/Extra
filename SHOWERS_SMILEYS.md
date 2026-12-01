@@ -3,10 +3,10 @@
 Separate script: `atlasbss-showers-smileys.lua`.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/DarkBotGen/atlasbss/main/loader-rbc-edition.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/DarkBotGen/Extra/main/loader-rbc-edition.lua"))()
 ```
 
-This build starts from the untouched original Atlas source, not Atlas+. It adds the fast first-to-last star shower collector with numbered world indicators, and improved smiley collection through the existing Farm Duped Tokens toggle and Smiley Token Wait Duration timer, with ready-token selection and bounded retries. Other farming and RBC behavior stays original. It does not include Atlas+ coconut-team coordination, quadrant routes, or RBC rewrites.
+This build starts from the untouched original Atlas source, not Atlas+. It adds the fast first-to-last star shower collector with numbered world indicators, the Atlas+ Coconut Combo coordinator (`Enable Coconut Combo`, `Catch All Combos in Field`, `Main Account`, `Main: Catch Every Nth Drop`, `Fast Combo Maximum Speed`), and improved smiley collection through the existing Farm Duped Tokens toggle and Smiley Token Wait Duration timer, with ready-token selection and bounded retries. Other farming and RBC behavior stays original. It does not include Atlas+ quadrant routes or RBC rewrites.
 
 Enable Auto Farm and Farm Showers to collect showers while gathering. Enable Farm Duped Tokens for smiley collection; the existing Smiley Token Wait Duration controls when smileys become eligible. The separate loader resolves the current Git revision and downloads only this separate build. The existing main script and loader are unchanged.
 

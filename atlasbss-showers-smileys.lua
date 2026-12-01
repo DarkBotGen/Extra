@@ -57,6 +57,7 @@ if identifyexecutor then
 end
 
 local cfg = {
+	coconutcombo = { enabled = false, catchall = false, main = "None", mainevery = 3, maxspeed = 180 },
 	vars = {
 		walkspeedenabled = false,
 		walkspeed = 45,
@@ -88,9 +89,6 @@ local cfg = {
 		autoguidingstar = false,
 		guidingfieldblacklist = false,
 		smileytime = 4,
-		farmcombococonuts = true,
-		combofield = false,
-		comboamount = 0,
 		farmblooms = false,
 		farmpetals = true,
 		farmbubbles = false,
@@ -1381,7 +1379,7 @@ end
 
 threads.Add = function(manager, threadId, callback, delaySeconds, ...)
 	if manager.closed then return end
-	local exclusive = smoothMovement.showerController
+	local exclusive = (smoothMovement.comboController and smoothMovement.comboController.active and smoothMovement.comboController) or smoothMovement.showerController
 	if exclusive and exclusive.active and exclusive:IsMovementJob(threadId) then
 		local pending = exclusive.paused or smoothMovement.showerController.paused
 		pending[threadId] = {callback=callback,args=table.pack(...),delaySeconds=delaySeconds}
@@ -1737,6 +1735,701 @@ function showerController:CreateMovementTween(root, info, properties)
 end
 
 smoothMovement.showerController = showerController
+
+-- Atlas+ Coconut Combo controller: catches own combo from drop 1 (0x) onward and yields every Nth drop to Main.
+local comboController = {records={}, byKey={}, chains={}, chainCount=0, disks={}, mainZones={}, skipZones={}, serial=0, active=false, comboPriority=false, ownPriority=false, privatePriority=false, status="Disabled", mainDebug="Main: Disabled"}
+smoothMovement.comboController = comboController
+
+function comboController:FieldAt(position)
+	local field=getFieldAt(position)
+	if field then return field end
+	if self.fieldFallback then return self.fieldFallback(position) end
+end
+
+function comboController:IsCatchAll()
+	return cfg.coconutcombo and cfg.coconutcombo.catchall==true
+end
+
+function comboController:Managed()
+	return cfg.coconutcombo and (cfg.coconutcombo.enabled==true or cfg.coconutcombo.catchall==true)
+end
+
+function comboController:MainChimeInterval()
+	local n=tonumber(cfg.coconutcombo and cfg.coconutcombo.mainevery)
+	if n==nil or n~=n then return 3 end
+	return math.clamp(math.floor(n),0,10)
+end
+
+function comboController:Owner(value)
+	if typeof(value) == "Instance" and value:IsA("Player") then return value.Name end
+	if type(value) == "string" and not tonumber(value) then return value end
+	local id = tonumber(value)
+	if id then
+		for _, player in ipairs(getService("Players"):GetPlayers()) do
+			if player.UserId == id then return player.Name end
+		end
+	end
+end
+
+function comboController:IsMainAccount()
+	local main=cfg.coconutcombo and cfg.coconutcombo.main
+	return type(main)=="string" and main~="" and main~="None" and string.lower(localPlayer.Name)==string.lower(main)
+end
+
+function comboController:MainOwned(owner)
+	local main=cfg.coconutcombo and cfg.coconutcombo.main
+	return type(owner)=="string" and type(main)=="string" and main~="" and main~="None"
+		and string.lower(owner)==string.lower(main)
+end
+
+function comboController:IsMainInField(r, myField)
+	local main=cfg.coconutcombo and cfg.coconutcombo.main
+	if type(main)~="string" or main=="" or main=="None" then return false end
+	local playersService=getService("Players")
+	if not playersService then return false end
+	local mainLower=string.lower(main)
+	local matched
+	for _,p in ipairs(playersService:GetPlayers()) do
+		if p and type(p.Name)=="string" and string.lower(p.Name)==mainLower then matched=p;break end
+	end
+	if not matched then
+		for _,p in ipairs(playersService:GetPlayers()) do
+			if p and type(p.DisplayName)=="string" and string.lower(p.DisplayName)==mainLower then matched=p;break end
+		end
+	end
+	if not matched or matched==localPlayer then return false end
+	local char=matched.Character
+	local mainRoot=char and char:FindFirstChild("HumanoidRootPart")
+	local h=char and char:FindFirstChildOfClass("Humanoid")
+	if not mainRoot or not h or h.Health<=0 then return false end
+	local rField=type(r.field)=="string" and r.field or ""
+	if rField~="" then
+		local mf=self:FieldAt(mainRoot.Position)
+		return mf~=nil and mf.Name==rField
+	end
+	if myField then
+		local mf=self:FieldAt(mainRoot.Position)
+		return mf~=nil and mf.Name==myField.Name
+	end
+	if math.abs(mainRoot.Position.Y-r.position.Y)<=14 then
+		local dx,dz=mainRoot.Position.X-r.position.X,mainRoot.Position.Z-r.position.Z
+		return dx*dx+dz*dz<=150*150
+	end
+	return false
+end
+
+function comboController:Observe(effectName, data)
+	if not self:Managed() or type(data)~="table" then return end
+	local kicked=(effectName=="KickedComboCoconut")
+	if effectName~="FallingCoconut" and not kicked then return end
+	local now=os.clock()
+	local kickedSource, kickedDist = nil, 8
+	if kicked and typeof(data.Pos1)=="Vector3" then
+		for _,r in ipairs(self.records) do
+			local d=(r.position-data.Pos1).Magnitude
+			if d<kickedDist and r.owner then kickedSource,kickedDist=r,d end
+			if now-r.seen>0.05 and d<6 then r.deadline=math.min(r.deadline,now-0.26) end
+		end
+		for _,entry in pairs(self.disks or {}) do
+			if entry.fallback then
+				local d=(entry.fallback.position-data.Pos1).Magnitude
+				if d<kickedDist and entry.fallback.owner then kickedSource,kickedDist=entry.fallback,d end
+				if now-entry.fallback.seen>0.05 and d<6 then entry.fallback.deadline=math.min(entry.fallback.deadline,now-0.26) end
+			end
+		end
+	end
+	if (not kicked and not data.Combo) or data.Friendly==false then return end
+	local goal=kicked and (data.GoalPos or data.EndPos or data.Pos2 or data.Pos) or data.Pos
+	local dur=tonumber(data.FallDuration or data.Dur or data.Duration)
+	if typeof(goal)~="Vector3" or not dur or dur~=dur or dur<=0 or dur>12 then
+		self.effectStatus=kicked and "Combo kicked" or "Landing FX missing position or duration"
+		return
+	end
+	local radius=math.clamp(tonumber(data.Radius or data.Rad) or 13,8,25)
+	local id=data.ComboID or data.ChainID or data.FEID or data.ID
+	local chainKey=(type(id)=="number" or type(id)=="string") and tostring(id) or nil
+	local chain=chainKey and self.chains[chainKey]
+	if chain and chain.expires<=now then chain=nil end
+	local stack=type(data.Combo)=="number" and data.Combo or nil
+	if stack and (stack~=stack or stack<0 or stack==math.huge) then stack=nil end
+	local explicit=self:Owner(data.ComboOwner) or self:Owner(data.Owner)
+	local private=(not kicked) and (stack==0)
+	local owner=explicit or (not private and chain and chain.owner) or (not private and kickedSource and kickedSource.owner) or self:Owner(data.Player) or self:Owner(data.PID) or self:Owner(data.Target)
+	if private and not owner then owner=localPlayer.Name end
+	local runKey=owner and ("owner:"..string.lower(owner))
+	local run=runKey and self.chains[runKey]
+	local previous=(chain and chain.record) or (run and run.expires>now and run.record)
+	if previous and previous.stack==stack and now-previous.seen<0.075 and (previous.position-goal).Magnitude<0.1 then return end
+	if #self.records>=32 then return end
+	if previous then
+		previous.deadline=math.min(previous.deadline,now-0.26)
+	end
+	local field=self:FieldAt(goal)
+	self.serial+=1
+	local fieldName=field and field.Name or ""
+	local key=string.format("%s:%.1f:%.1f:%.1f:%s:%d",string.lower(owner or "unknown"),goal.X,goal.Y,goal.Z,tostring(id or data.Points or 0),self.serial)
+	local record={
+		key=key,
+		owner=owner,
+		ownerLower=owner and string.lower(owner) or nil,
+		position=goal,
+		radius=radius,
+		deadline=now+dur,
+		private=private,
+		stack=stack,
+		field=fieldName,
+		seen=now,
+		chain=chainKey,
+		mainInside=false,
+	}
+	if chainKey and owner then
+		if self.chains[chainKey] or self.chainCount<64 then
+			if not self.chains[chainKey] then self.chainCount+=1 end
+			self.chains[chainKey]={owner=owner,record=record,expires=now+30}
+		end
+	end
+	if runKey and (self.chains[runKey] or self.chainCount<64) then
+		if not self.chains[runKey] then self.chainCount+=1 end
+		self.chains[runKey]={owner=owner,record=record,expires=now+30}
+	end
+	self.byKey[key]=record
+	self.records[#self.records+1]=record
+	self.lastOwner=owner or "Unknown"
+	self.effectStatus=string.format("%s: %s | %s | %s",effectName,owner or "unknown",stack~=nil and (tostring(stack).."x") or "?x",fieldName)
+end
+
+function comboController:TrackDisk(disk)
+	if not self:Managed() then return end
+	self.disks=self.disks or {}
+	if not self.disks[disk] then self.disks[disk]={seen=os.clock()} end
+end
+
+function comboController:ReadDiskStack(disk)
+	if disk.Name==true then
+		return type(disk.Combo)=="number" and disk.Combo or nil
+	end
+	local ok,text=pcall(function()
+		local attach=disk:FindFirstChild("GuiAttach")
+		local gui=attach and attach:FindFirstChild("Gui")
+		local label=gui and gui:FindFirstChild("TextLabel")
+		return label and label.Text
+	end)
+	if ok and type(text)=="string" then
+		return tonumber(string.match(text,"%d+"))
+	end
+end
+
+function comboController:SyncDisks(now)
+	for target in pairs(self.atlasTargets and self:atlasTargets() or {}) do self:TrackDisk(target) end
+	for disk,entry in pairs(self.disks or {}) do
+		local virtual=(disk.Name==true)
+		if (virtual and now>=(disk.ExpiresAt or entry.seen+12)) or (not virtual and not disk.Parent) or now-entry.seen>12 then
+			if entry.record and not virtual then entry.record.deadline=math.min(entry.record.deadline,now-0.26) end
+			if entry.fallback then entry.fallback.deadline=math.min(entry.fallback.deadline,now-0.26) end
+			self.disks[disk]=nil
+		elseif virtual or disk:FindFirstChild("GuiAttach") then
+			local position=disk.Position
+			local diskRadius=(not virtual and typeof(disk.Size)=="Vector3" and disk.Size.X>20) and math.clamp(disk.Size.X/2,13,20) or 13
+			local match
+			for _,r in ipairs(self.records) do
+				if r.deadline+0.12>now and math.abs(r.seen-entry.seen)<2
+					and (r.position-position).Magnitude<14
+					and (not match or (r.position-position).Magnitude<(match.position-position).Magnitude) then match=r end
+			end
+			if match then
+				match.position=position
+				match.radius=diskRadius
+				entry.record=match
+				entry.fallback=nil
+			elseif not entry.record then
+				if not entry.fallback then
+					local labelStack=self:ReadDiskStack(disk)
+					local isPrivateZero=(labelStack==0)
+					local field=self:FieldAt(position)
+					local fieldName=field and field.Name or ""
+					entry.fallback={
+						key="disk:"..tostring(disk),
+						owner=isPrivateZero and localPlayer.Name or nil,
+						ownerLower=isPrivateZero and string.lower(localPlayer.Name) or nil,
+						private=isPrivateZero,
+						stack=labelStack,
+						position=position,
+						radius=diskRadius,
+						field=fieldName,
+						deadline=virtual and (disk.ExpiresAt or entry.seen+4) or (entry.seen+4),
+						seen=entry.seen,
+						mainInside=false,
+					}
+					self.effectStatus=isPrivateZero and ("Combo disk (0x) | "..fieldName) or ("Combo disk ("..tostring(labelStack or "?").."x) | "..fieldName)
+				else
+					entry.fallback.position=position
+					entry.fallback.radius=diskRadius
+					if entry.fallback.stack==nil then
+						local labelStack=self:ReadDiskStack(disk)
+						if labelStack~=nil then
+							entry.fallback.stack=labelStack
+							if labelStack==0 then
+								entry.fallback.private=true
+								entry.fallback.owner=localPlayer.Name
+								entry.fallback.ownerLower=string.lower(localPlayer.Name)
+								self.effectStatus="Combo disk (0x) | "..(entry.fallback.field or "")
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+function comboController:ActiveCombos(now)
+	local list={}
+	for _,r in ipairs(self.records) do
+		if r.deadline+0.12>now then list[#list+1]=r end
+	end
+	for _,entry in pairs(self.disks or {}) do
+		if not entry.record and entry.fallback and entry.fallback.deadline+0.12>now then
+			list[#list+1]=entry.fallback
+		end
+	end
+	return list
+end
+
+function comboController:HelperNear(r)
+	local playersService=getService("Players")
+	if not playersService then return false end
+	local rField=type(r.field)=="string" and r.field or ""
+	for _,p in ipairs(playersService:GetPlayers()) do
+		if p~=localPlayer then
+			local char=p.Character
+			local pRoot=char and char:FindFirstChild("HumanoidRootPart")
+			local h=char and char:FindFirstChildOfClass("Humanoid")
+			if pRoot and h and h.Health>0 then
+				if rField~="" then
+					local pf=self:FieldAt(pRoot.Position)
+					if pf and pf.Name==rField then return true end
+				elseif math.abs(pRoot.Position.Y-r.position.Y)<=25 then
+					local dx,dz=pRoot.Position.X-r.position.X,pRoot.Position.Z-r.position.Z
+					if dx*dx+dz*dz<=120*120 then return true end
+				end
+			end
+		end
+	end
+	return false
+end
+
+function comboController:MainShouldCatch(r)
+	local every=self:MainChimeInterval()
+	if every<=0 or r.private or type(r.stack)~="number" or r.stack<=0 then return true end
+	if r.stack%every==0 then return true end
+	if not self:HelperNear(r) then return true end
+	return false
+end
+
+function comboController:MainShouldIntercept(r)
+	if not self:IsMainAccount() or self:IsCatchAll() then return false end
+	if r.private or type(r.stack)~="number" or r.stack<=0 then return false end
+	local every=self:MainChimeInterval()
+	if every<=0 then return false end
+	local localLower=string.lower(localPlayer.Name)
+	if r.ownerLower==localLower then return false end
+	return r.stack%every==0
+end
+
+function comboController:AltShouldYieldToMain(r, myField)
+	if self:IsMainAccount() or self:IsCatchAll() then return false end
+	if r.private or type(r.stack)~="number" or r.stack<=0 then return false end
+	local every=self:MainChimeInterval()
+	if every<=0 or r.stack%every~=0 then return false end
+	return self:IsMainInField(r, myField)
+end
+
+function comboController:IsRestrictedZone()
+	return false
+end
+
+function comboController:PathCrossesRestrictedZone()
+	return false
+end
+
+function comboController:BlocksMove()
+	return false
+end
+
+function comboController:MatchesField(r, root, myField, allowPrivate)
+	myField=myField or self:FieldAt(root.Position)
+	local myFieldName=myField and myField.Name or ""
+	local dx,dz=r.position.X-root.Position.X,r.position.Z-root.Position.Z
+	local dist=math.sqrt(dx*dx+dz*dz)
+	if myFieldName~="" and r.field==myFieldName then return true end
+	if allowPrivate and r.private and math.abs(r.position.Y-root.Position.Y)<=20 and dist<=160 then return true end
+	if (myFieldName=="" or r.field=="") and math.abs(r.position.Y-root.Position.Y)<=12 and dist<=150 then return true end
+	return false
+end
+
+function comboController:OwnComboLanding(root, combos, now, myField)
+	local localLower=string.lower(localPlayer.Name)
+	local isMain=self:IsMainAccount()
+	local best
+	for _,r in ipairs(combos) do
+		if r.ownerLower==localLower and r.deadline+0.12>now and self:MatchesField(r,root,myField,true) then
+			local allowed
+			if isMain then allowed=self:MainShouldCatch(r) else allowed=not self:AltShouldYieldToMain(r,myField) end
+			if allowed and (not best or r.deadline<best.deadline or (r.deadline==best.deadline and r.private and not best.private)) then
+				best=r
+			end
+		end
+	end
+	return best
+end
+
+function comboController:MainComboLanding(root, combos, now, myField)
+	if self:IsMainAccount() then return nil end
+	local best
+	for _,r in ipairs(combos) do
+		if not r.private and self:MainOwned(r.owner) and r.deadline+0.12>now and self:MatchesField(r,root,myField,false)
+			and not self:AltShouldYieldToMain(r,myField) then
+			if not best or r.deadline<best.deadline then best=r end
+		end
+	end
+	return best
+end
+
+function comboController:MainInterceptComboLanding(root, combos, now, myField)
+	if not self:IsMainAccount() or self:IsCatchAll() then return nil end
+	local localLower=string.lower(localPlayer.Name)
+	local best
+	for _,r in ipairs(combos) do
+		if not r.private and r.ownerLower~=localLower and r.deadline+0.12>now
+			and self:MainShouldIntercept(r) and self:MatchesField(r,root,myField,false) then
+			if not best or r.deadline<best.deadline then best=r end
+		end
+	end
+	return best
+end
+
+function comboController:AnyFieldComboLanding(root, combos, now, myField)
+	local best
+	for _,r in ipairs(combos) do
+		if r.deadline+0.12>now and self:MatchesField(r,root,myField,true) then
+			if not best or r.deadline<best.deadline or (r.deadline==best.deadline and r.private and not best.private) then
+				best=r
+			end
+		end
+	end
+	return best
+end
+
+function comboController:TravelBlocked()
+	local lock=self.taskTravel
+	if lock and (coroutine.status(lock.thread)=="dead" or localPlayer.Character~=lock.character) then self.taskTravel=nil;lock=nil end
+	return lock~=nil or state.tweennoclip~=nil or state.fasttween==true or state.movementTween~=nil
+end
+
+function comboController:WithTaskTravel(callback,...)
+	local running=coroutine.running()
+	if self.taskTravel and self.taskTravel.thread==running then return callback(...) end
+	while self:TravelBlocked() do
+		if state.stop then error("return",0) end
+		RunService.Heartbeat:Wait()
+	end
+	local lock={thread=running,character=localPlayer.Character}
+	self.taskTravel=lock
+	self.comboPriority,self.ownPriority,self.privatePriority=false,false,false
+	self:Finish("Task travel has movement priority")
+	local result=table.pack(pcall(callback,...))
+	if not result[1] then pcall(stopMovement) end
+	if not state.stop and self.awaitLanding and localPlayer.Character==lock.character then pcall(self.awaitLanding) end
+	if self.taskTravel==lock then self.taskTravel=nil end
+	if not result[1] then error(result[2],0) end
+	return table.unpack(result,2,result.n)
+end
+
+function comboController:Available(bypassActivity)
+	if self:TravelBlocked() then return false end
+	local bypass=(bypassActivity==true) or (self.session~=nil and (self.session.yieldJob~=nil or self.session.catchAll==true))
+	local focused=bypass or self.comboPriority or self.ownPriority
+	if self.closed or state.stop or (showerController.active and not focused) then return false end
+	local char = localPlayer.Character
+	local h = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not h or not root or h.Health <= 0 then return false end
+	if not bypass and cfg.autofarm.enabled and (state.activityStatus ~= 1 or state.fasttween) then return false end
+	return true, h, root
+end
+
+function comboController:IsMovementJob(id)
+	return showerController:IsMovementJob(id)
+end
+
+function comboController:ApplyDensity(session)
+	pcall(function()
+		local root=session.root
+		local physical=root.CurrentPhysicalProperties
+		if not physical then return end
+		session.originalPhysical=root.CustomPhysicalProperties
+		session.originalMassless=root.Massless
+		session.densityChanged=true
+		root.Massless=false
+		root.CustomPhysicalProperties=PhysicalProperties.new(math.clamp(physical.Density*10,0.01,100),physical.Friction,physical.Elasticity,physical.FrictionWeight,physical.ElasticityWeight)
+	end)
+end
+
+function comboController:Finish(reason)
+	local session = self.session
+	if not session then self.status=reason or "Waiting for combo";return end
+	self.session, self.active = nil, false
+	threads:Cancel("comboAtlasCatch")
+	if session.densityChanged then
+		pcall(function()session.root.CustomPhysicalProperties=session.originalPhysical end)
+		pcall(function()session.root.Massless=session.originalMassless end)
+	end
+	RunService:UnbindFromRenderStep("AtlasComboMovement")
+	local env = type(getgenv)=="function" and getgenv() or _G
+	if env[session.leaseKey] == session.lease then env[session.leaseKey] = session.previousLease end
+	pcall(function()
+		session.h:Move(Vector3.zero,false)
+		session.h.WalkSpeed=session.originalSpeed
+		session.root.AssemblyLinearVelocity=Vector3.zero
+	end)
+	if session.controls and session.restoreControls then pcall(function()session.controls:Enable()end) end
+	if smoothMovement then smoothMovement.goal=nil end
+	self.status=reason or "Waiting for combo"
+	showerController:ResumeOthers()
+end
+
+function comboController:Begin(job, h, root)
+	if self.session and self.session.key == job.key then return self.session end
+	self:Finish("Changing combo landing")
+	if showerController.active or self.closed or self:TravelBlocked() then return end
+	local env = type(getgenv)=="function" and getgenv() or _G
+	local key = "AtlasTemporaryPMS_" .. localPlayer.UserId
+	local s = {key=job.key,h=h,root=root,originalSpeed=h.WalkSpeed,leaseKey=key,lease={},previousLease=env[key],direction=Vector3.zero,speed=0,yieldJob=job.yielding and job or nil,catchAll=job.catchAll==true}
+	pcall(function()
+		local module=localPlayer.PlayerScripts:FindFirstChild("PlayerModule")
+		if module then s.controls=require(module):GetControls();s.restoreControls=s.controls.controlsEnabled~=false;s.controls:Disable() end
+	end)
+	self.session,self.active=s,true
+	showerController:PauseOthers()
+	self:ApplyDensity(s)
+	RunService:BindToRenderStep("AtlasComboMovement",Enum.RenderPriority.Character.Value+1,function()
+		self:Drive(s)
+	end)
+	return s
+end
+
+-- Heartbeat also drives movement, since rendering can be disabled or throttled.
+function comboController:Drive(s)
+	if self.session~=s then return end
+	if not self:Available() or not s.root.Parent then self:Finish("Combo movement interrupted");return end
+	local env=type(getgenv)=="function" and getgenv() or _G
+	s.lease.speed,s.lease.expires=s.speed,os.clock()+0.3
+	env[s.leaseKey]=s.lease
+	s.h.WalkSpeed=s.speed
+	if not self.atlasCatch or s.speed==0 or s.yieldJob then s.h:Move(s.direction,false) end
+end
+
+function comboController:Tick()
+	local now=os.clock()
+	for key,chain in pairs(self.chains) do
+		if chain.expires<=now then self.chains[key]=nil;self.chainCount-=1 end
+	end
+	for i=#self.records,1,-1 do
+		local r=self.records[i]
+		if now>r.deadline+0.25 then
+			if self.byKey[r.key]==r then self.byKey[r.key]=nil end
+			table.remove(self.records,i)
+		end
+	end
+	if not self:Managed() then
+		table.clear(self.mainZones)
+		table.clear(self.skipZones)
+		self.mainDebug="Main: Disabled"
+		self.ownPriority,self.comboPriority,self.privatePriority=false,false,false
+		self:Finish("Disabled")
+		return
+	end
+	if self:TravelBlocked() then
+		table.clear(self.mainZones)
+		table.clear(self.skipZones)
+		self.ownPriority,self.comboPriority,self.privatePriority=false,false,false
+		self:Finish("Task travel protected; combo movement deferred")
+		return
+	end
+	local character=localPlayer.Character
+	local root=character and character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		table.clear(self.mainZones)
+		table.clear(self.skipZones)
+		self.ownPriority,self.comboPriority,self.privatePriority=false,false,false
+		self:Finish("No character")
+		return
+	end
+	self:SyncDisks(now)
+	local combos=self:ActiveCombos(now)
+	local myField=self:FieldAt(root.Position)
+	local catchAll=self:IsCatchAll()
+	local every=self:MainChimeInterval()
+	if catchAll then
+		self.mainDebug="Catch All ON: Main rules ignored"
+	elseif self:IsMainAccount() then
+		self.mainDebug=string.format("Main: this account (own + alts every %d)",every)
+	else
+		local main=cfg.coconutcombo and cfg.coconutcombo.main
+		if type(main)=="string" and main~="" and main~="None" then
+			self.mainDebug=string.format("Main: %s (yields every %d)",main,every)
+		else
+			self.mainDebug="Main: NOT SET (set Main Account!)"
+		end
+	end
+	local job=catchAll and self:AnyFieldComboLanding(root,combos,now,myField)
+		or (self:OwnComboLanding(root,combos,now,myField) or (self:IsMainAccount() and self:MainInterceptComboLanding(root,combos,now,myField) or self:MainComboLanding(root,combos,now,myField)))
+	if job and catchAll then job.catchAll=true end
+	self.privatePriority=(job~=nil and job.private==true)
+	self.ownPriority=(job~=nil)
+	self.comboPriority=(job~=nil)
+	if job and showerController.active and showerController.cancel then showerController.cancel("Coconut Combo has priority") end
+	local available,h,activeRoot=self:Available(catchAll and job~=nil)
+	if not available then self:Finish("Busy with another activity");return end
+	if self.session and (self.session.root~=activeRoot or self.session.h~=h) then self:Finish("Character changed") end
+	if not job then
+		self:Finish("Waiting for combo")
+		return
+	end
+	local s=self:Begin(job,h,activeRoot)
+	if not s then return end
+	local delta=Vector3.new(job.position.X-activeRoot.Position.X,0,job.position.Z-activeRoot.Position.Z)
+	local d=delta.Magnitude
+	local cap=math.max(180,tonumber(cfg.coconutcombo.maxspeed) or 180)
+	local elapsed=now-(s.lastUpdate or (now-1/30))
+	s.lastUpdate=now
+	s.speed=d>0.5 and math.min(cap,d/math.max(0.05,elapsed+1/60)) or 0
+	s.direction=d>0.5 and delta.Unit or Vector3.zero
+	if d<=0.5 then
+		local v=activeRoot.AssemblyLinearVelocity
+		activeRoot.AssemblyLinearVelocity=Vector3.new(0,v.Y,0)
+		activeRoot.AssemblyAngularVelocity=Vector3.zero
+	end
+	s.yieldJob=nil
+	s.target=s.target or {Name=true}
+	s.target.Position,s.target.ExpiresAt=job.position,job.deadline
+	self:Drive(s)
+	if self.atlasCatch and not threads:Get("comboAtlasCatch") then
+		threads:Add("comboAtlasCatch",function()self.atlasCatch(s.target,s)end)
+	end
+	local stackText=job.stack~=nil and (tostring(job.stack).."x") or "?"
+	local isOwn=job.ownerLower==string.lower(localPlayer.Name)
+	local verb=(self:IsMainAccount() and not isOwn and not catchAll) and "Intercepting" or "Catching"
+	local label=isOwn and "own" or tostring(job.owner or (catchAll and "field" or (self:IsMainAccount() and "alt" or cfg.coconutcombo.main)))
+	self.status=string.format("%s %s combo (%s) | %.0f PMS",verb,label,stackText,s.speed)
+end
+
+function comboController:Configure()
+	self:Finish("Settings changed")
+	table.clear(self.mainZones)
+	table.clear(self.skipZones)
+	if not self:Managed() then self.mainDebug="Main: Disabled" end
+	if self:Managed() and self.installObserver then self:installObserver() end
+end
+
+function comboController:Start()
+	if self.started then return end
+	self.started=true
+	local fx=gameApi.Events and gameApi.Events:FindFirstChild("LocalFX")
+	if fx and fx:IsA("RemoteEvent") then
+		connections:Add("comboComboFX",fx.OnClientEvent:Connect(function(name,data)
+			if type(data)=="table" then pcall(function()self:Observe(name,data)end) end
+		end))
+		self.observesRemote=true
+	end
+	local elapsed,uiElapsed=0,0
+	connections:Add("comboComboTick",RunService.Heartbeat:Connect(function(dt)
+		local hasActivity=self.active or #self.records>0 or (self.disks and next(self.disks)~=nil)
+		elapsed+=dt
+		if not hasActivity and elapsed<0.25 then return end
+		elapsed=0
+		local ok,err=pcall(function()self:Tick()end)
+		if not ok then self:Finish("Combo movement stopped by error");self.status=tostring(err) end
+		uiElapsed+=dt
+		if uiElapsed>=0.1 then
+			uiElapsed=0
+			if self.statusLabel then self.statusLabel.Text="Combo: "..self.status end
+			if self.mainLabel then self.mainLabel.Text=self.mainDebug end
+			if self.effectLabel then self.effectLabel.Text="Tracking: "..(self.effectStatus or "waiting for combo") end
+		end
+	end))
+	local particles=workspace:FindFirstChild("Particles")
+	if particles then
+		for _,disk in ipairs(particles:GetChildren()) do
+			if disk.Name=="WarningDisk" and disk:IsA("BasePart") and disk.Size.X>20 and disk.Size.X<=38 then self:TrackDisk(disk) end
+		end
+	end
+	self:Configure()
+end
+
+function comboController:Shutdown()
+	self.closed=true
+	connections:Cancel("comboComboTick")
+	connections:Cancel("comboComboFX")
+	connections:Cancel("comboPlayerAdded")
+	self:Finish("Unloaded")
+	if self.disks then table.clear(self.disks) end
+	self.atlasTargets=nil
+	self.taskTravel=nil
+	table.clear(self.records);table.clear(self.byKey);table.clear(self.chains);table.clear(self.mainZones);table.clear(self.skipZones);self.chainCount=0
+	self.mainDebug="Main: Disabled"
+end
+
+function comboController:BuildMenu(tab)
+	local folder=tab.AddFolder("Coconut Combo")
+	folder.AddSwitch("Enable Coconut Combo",function()self:Configure()end,"coconutcombo","enabled")
+	folder.AddSwitch("Catch All Combos in Field",function()self:Configure()end,"coconutcombo","catchall",{Tooltip="Catches every combo in your current field regardless of owner and ignores Main Account exit rules (for Coconut Field alts)."})
+	local playersService=getService("Players")
+	local names,seen={"None"},{None=true}
+	local savedMain=cfg.coconutcombo.main
+	if type(savedMain)=="string" and savedMain~="" and not seen[savedMain] then
+		seen[savedMain]=true
+		names[#names+1]=savedMain
+	end
+	for _,p in ipairs(playersService:GetPlayers()) do
+		if p and type(p.Name)=="string" and not seen[p.Name] then
+			seen[p.Name]=true
+			names[#names+1]=p.Name
+		end
+	end
+	local mainDropdown=folder.AddDropdown("Main Account",names,nil,function()self:Configure()end,"coconutcombo","main")
+	local initialMain=(type(savedMain)=="string" and savedMain~="" and savedMain~="None") and savedMain or nil
+	folder.AddTextBox("Main Account Username",function(text)
+		local trimmed=string.match(tostring(text or ""),"^%s*(.-)%s*$")
+		local value=(trimmed and trimmed~="") and trimmed or "None"
+		cfg.coconutcombo.main=value
+		if not seen[value] then
+			seen[value]=true
+			pcall(function() mainDropdown.Add(value) end)
+		end
+		pcall(function() mainDropdown.SetValue(value) end)
+		saveConfig()
+		self:Configure()
+	end,initialMain,true)
+	if playersService.PlayerAdded then
+		connections:Add("comboPlayerAdded",playersService.PlayerAdded:Connect(function(player)
+			local pname=player and player.Name
+			if type(pname)=="string" and pname~="" and not seen[pname] then
+				seen[pname]=true
+				pcall(function() mainDropdown.Add(pname) end)
+			end
+		end))
+	end
+	folder.AddSlider("Fast Combo Maximum Speed",function()self:Configure()end,30,240,"coconutcombo","maxspeed",{Left=true})
+	folder.AddSlider("Main: Catch Every Nth Drop",function()self:Configure()end,0,10,"coconutcombo","mainevery",{Left=true})
+	self.statusLabel=folder.AddLabel("Combo: Disabled")
+	self.mainLabel=folder.AddLabel(self.mainDebug or "Main: Disabled")
+	self.effectLabel=folder.AddLabel("Tracking: waiting for combo")
+	folder.AddLabel("Alts chase only their own combo + Main's combo, letting Main catch every Nth drop.")
+	folder.AddLabel("Main catches own + alts' combos on every Nth drop (e.g. 3x, 6x, 9x); no circle scanning.")
+	folder.AddLabel("Coconut Field alts: turn ON Catch All Combos in Field to catch everything in that field.")
+	folder.Toggle(true,true)
+end
 
 
 do
@@ -5675,7 +6368,7 @@ do
 
 	if workspace:FindFirstChild("Collectibles") then
 		local function v69(target)
-			if showerController.active then return end
+			if showerController.active or comboController.active then return end
 			local distance = distanceTo(target)
 			local tween = showerController:CreateMovementTween(getRootPart(), TweenInfo.new(distance / 200, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = CFrame.new(target) })
 			stopMovement()
@@ -5982,6 +6675,7 @@ do
 		local L = n.Name
 
 		if L == "WarningDisk" then
+			if n.Size.X > 20 and n.Size.X <= 38 then comboController:TrackDisk(n) end
 			if cfg.autofarm.farmmeteorshowers and RunService.Heartbeat:Wait() and n.BrickColor.Name == "Royal purple" then
 				tracked.meteors[n] = true
 			end
@@ -5992,9 +6686,10 @@ do
 				if state.coconuts then
 					state.coconuts += 1
 				end
-			elseif n.Size.X > 20 and n.Size.X < 40 and (cfg.autofarm.farmcoconuts or cfg.autofarm.farmcombococonuts or cfg.convert.coconut) then
+			elseif n.Size.X > 20 and n.Size.X < 40 and (cfg.autofarm.farmcoconuts or cfg.convert.coconut or comboController:Managed()) then
 				if n:FindFirstChild("GuiAttach") then
 					tracked.combococonuts[n] = true
+					comboController:TrackDisk(n)
 				else
 					tracked.coconuts[n] = os.time()
 					local P
@@ -6003,15 +6698,16 @@ do
 						if l.Name == "GuiAttach" then
 							tracked.coconuts[n] = nil
 							tracked.combococonuts[n] = true
+							comboController:TrackDisk(n)
 							P:Disconnect()
 						end
 					end)
 
-					task.wait(0.25)
-
-					if P then
-						P:Disconnect()
-					end
+					task.delay(0.25, function()
+						if P and P.Connected then
+							P:Disconnect()
+						end
+					end)
 				end
 			elseif n.Size.X == 10 and cfg.combat.killvicious then
 				tracked.avoid[n] = 8
@@ -7472,6 +8168,11 @@ do
 			end
 		end
 	end
+
+	comboController.awaitLanding = waitForLanding
+	local tweenTaskTravel, graphTaskTravel = tweenTo, travelTo
+	tweenTo = function(...) return comboController:WithTaskTravel(tweenTaskTravel, ...) end
+	travelTo = function(...) return comboController:WithTaskTravel(graphTaskTravel, ...) end
 
 	goTo = function(target, label, gentleTween)
 		if distanceTo(target) > 10 then
@@ -42045,6 +42746,9 @@ do
 		},
 		list = {},
 		LocalFX = function(owner, effectName, effectData)
+			if (effectName == "FallingCoconut" or effectName == "KickedComboCoconut") and type(effectData) == "table" and comboController and comboController:Managed() and not comboController.observesRemote then
+				pcall(function() comboController:Observe(effectName, effectData) end)
+			end
 			if effectName=="StarShowerGuide" or effectName=="FallingStar" or effectName=="BeesmasLightsFallingStar" then return true end
 			if effectName ~= "LocalTargetPracticeBeam" or effectData.Action ~= "Make" or effectData.Player ~= localPlayer then
 				if effectName ~= "LocalTargetPracticeBeam" or effectData.Action ~= "Touch" then
@@ -42117,7 +42821,7 @@ do
 							tracked.crabcoconuts[trackedEntry] = os.time()
 
 							trackedEntry.ExpiresAt = os.clock() + math.max(0, tonumber(2.6) or 0)
-						elseif effectData.Radius ~= 13 or not effectData.Friendly or not effectData.Combo or not cfg.autofarm.farmcombococonuts then
+						elseif effectData.Radius ~= 13 or not effectData.Friendly or not effectData.Combo or not comboController:Managed() then
 							if not (effectData.Radius ~= 13 or not effectData.Friendly) then
 								local coconutEntry = { Name = true, Position = effectData.Pos, Start = os.time() }
 								tracked.coconuts[coconutEntry] = true
@@ -42187,7 +42891,7 @@ do
 			end
 		end,
 		TokenSpawn = function(tokenData)
-			if showerController.active or not cfg.detected.fastraretween or not (not state.stop and not state.fasttween and not state.stopfasttween and not (not state.rares[string.match(tokenData.Icon, "%d+")] and (not state.rares.Sticker or not tokenData.Rainbow))) then
+			if showerController.active or comboController.active or not cfg.detected.fastraretween or not (not state.stop and not state.fasttween and not state.stopfasttween and not (not state.rares[string.match(tokenData.Icon, "%d+")] and (not state.rares.Sticker or not tokenData.Rainbow))) then
 				if tokenData.Icon ~= "rbxassetid://1629547638" then
 					local tokenEntry = { Name = true, Position = tokenData.Pos, Rainbow = tokenData.Rainbow, Icon = tokenData.Icon }
 					tracked.tokens[tokenEntry] = true
@@ -45633,7 +46337,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			local deadline=os.clock()+math.min(4,distanceTo(object.Position,true)/math.max(1,getHumanoid().WalkSpeed)+.75)+6
 			local nextMove=0
 			while os.clock()<deadline do
-				if showerController.active or state.stop then return true end
+				if showerController.active or comboController.active or state.stop then return true end
 				if object.Name==true then
 					if tracked.dupedsmiley[object.ID]~=object then return true end
 				elseif not object.Parent then
@@ -45777,7 +46481,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			local deadline=os.clock()+3
 			local nextMove=0
 			while os.clock()<deadline do
-				if state.stop or showerController.active or not cfg.rbc.enabled or not cfg.rbc.precise then return true end
+				if state.stop or showerController.active or comboController.active or not cfg.rbc.enabled or not cfg.rbc.precise then return true end
 				if object.Name==true then
 					if tracked.precise2[object.ID]~=object or object.Touched or object.Mark then return true end
 				elseif not object.Parent or object.BrickColor.Name=="Flint" or object.BrickColor.Name=="Alder" then return true end
@@ -45793,7 +46497,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 		end
 
 		pickTarget = function(opts)
-			if showerController.active then return "Safeshower" end
+			if showerController.active or comboController.active then return "Safeshower" end
 			local precisionKind,precisionTarget=pickRbcPrecision(opts)
 			if precisionTarget then return precisionKind,precisionTarget end
 			local smiley=pickFastSmiley(opts)
@@ -46208,7 +46912,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					return
 				end
 
-				local comboamount = autofarm.comboamount
+				local comboamount = autofarm.comboamount or 0
 				local comboamount2 = tracked.comboamount
 
 				if not (comboamount == 0 or not comboamount2) then
@@ -46596,6 +47300,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				end
 
 				for k in pairs(tracked.combococonuts) do
+					if true then break end
 					local comboDistance
 
 					if opts.ignorefield then
@@ -48408,7 +49113,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				return
 			end
 
-			local comboamount = autofarm.comboamount
+			local comboamount = autofarm.comboamount or 0
 			local comboamount2 = tracked.comboamount
 
 			if comboamount ~= 0 then
@@ -49805,6 +50510,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 
 			for k in pairs(tracked.combococonuts) do
+				if true then break end
 				if not ((not opts.ignorefield or getFieldAt(k.Position)) and not (not opts.ignorefield and getFieldAt(k.Position) == currentField) or not (not opts.avoid or not isPathClear(k.Position, opts.avoid))) then
 					local distance = distanceTo(k.Position, true)
 
@@ -51196,7 +51902,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 		end
 
-		collectObject = function(object, trackedKey, reachDistance, longTimeout, keepMoving, useTween, cloudMode, hasId)
+		collectObject = function(object, trackedKey, reachDistance, longTimeout, keepMoving, useTween, cloudMode, hasId, comboSession)
 			if not useTween then
 				if (reachDistance or 5) < distanceTo(object.Position, true) then
 					getHumanoid():MoveTo(object.Position)
@@ -51212,6 +51918,9 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 
 			while true do
+				if comboSession and (comboController.session ~= comboSession or state.stop or os.clock() > object.ExpiresAt + 0.12) then
+					return true
+				end
 				if cloudMode then
 					if not ((buffs.Cloud and buffs.Cloud.Size.Y.Scale or 0) < 0.8) then
 						return
@@ -63876,52 +64585,6 @@ do
 				end
 			end
 
-			if not (not autofarm.farmcombococonuts or not autofarm.combofield) then
-				for k in pairs(tracked.combococonuts) do
-					if (k.Name == true and k.Points or tonumber(string.match(k.GuiAttach.Gui.TextLabel.Text, "%d+")) or 0) > 0 then
-						state.combococonut = os.clock()
-						break
-					end
-				end
-
-				local ok2 = not state.combococonut
-
-				if not ok2 then
-					local combococonut = state.combococonut
-					ok2 = not (os.clock() - combococonut > 5)
-				end
-
-				if ok2 then
-					if state.combococonut then
-						if not state.combofield then
-							local v136 = nil
-
-							for k in pairs(availableFields) do
-								if k ~= currentFieldName then
-									local distance = distanceTo(workspace.FlowerZones[k].Position, true)
-
-									if not v136 or distance < v136.d then
-										v136 = { d = distance, v = k }
-									end
-								end
-							end
-
-							if v136 then
-								state.combofield = v136.v
-							end
-						end
-
-						if state.combofield then
-							options.loot = true
-							options.combo = true
-							setField(state.combofield)
-						end
-					end
-				else
-					state.combofield = nil
-				end
-			end
-
 			if currentFieldName == "Stump Field" then
 				killStumpSnail(true)
 			end
@@ -64091,7 +64754,7 @@ function showerController:Start()
  local bridge=self
  bridge.allowed=function()
   return not bridge.shuttingDown and cfg and state and not state.stop
-   and cfg.autofarm.enabled and cfg.autofarm.farmshowers and state.activityStatus == 1
+   and not comboController.comboPriority and not comboController:TravelBlocked() and cfg.autofarm.enabled and cfg.autofarm.farmshowers and state.activityStatus == 1
    and currentField ~= nil and getHumanoid().Health > 0 and getFieldAt(getRootPart().Position) == currentField
  end
  bridge.realPMS=function(h)
@@ -64346,6 +65009,7 @@ end
 local function releasePassive() end
 local function begin(g)
  if session or not bridge.allowed() then return end
+ comboController:Finish("Yielding to Star Shower")
  releasePassive()
  local char,h,root=atRoot();if not h or not root or h.Health<=0 then return end
  if not controls then
@@ -64672,6 +65336,7 @@ end
 end
 
 ScreenGui.Destroying:Connect(function()
+	comboController:Shutdown()
 	showerController:Shutdown()
 	visualOptimizer:Shutdown()
 	pcall(function() RunService:Set3dRenderingEnabled(true) end)
@@ -65052,9 +65717,6 @@ do
 				farmFolder.AddSwitch("Farm Petals", nil, "autofarm", "farmpetals")
 				farmFolder.AddSwitch("Farm Bubbles", nil, "autofarm", "farmbubbles")
 				farmFolder.AddSwitch("Farm Coconuts", nil, "autofarm", "farmcoconuts")
-				farmFolder.AddSwitch("Farm Combo Coconuts", nil, "autofarm", "farmcombococonuts", { Tooltip = "Maximum Combo 0 = No Limit" })
-				farmFolder.AddSlider("Maximum Combo Amount", nil, 0, 20, "autofarm", "comboamount", { Left = true })
-				farmFolder.AddSwitch("Change Field During Combo (Alt)", nil, "autofarm", "combofield")
 
 				farmFolder.AddSwitch("Farm Duped Tokens", function(n)
 					watchDupedTokens(n)
@@ -67553,7 +68215,7 @@ more accurate dodging]],
 					else
 						writefile("atlas-" .. localPlayer.Name .. ".json", config2 .. ".json")
 						task.wait(0.1)
-						loadstring(game:HttpGet("https://raw.githubusercontent.com/DarkBotGen/atlasbss/main/loader-rbc-edition.lua"))()
+						loadstring(game:HttpGet("https://raw.githubusercontent.com/DarkBotGen/Extra/main/loader-rbc-edition.lua"))()
 					end
 				end, 86)
 
@@ -68064,47 +68726,8 @@ Are you sure you want to enable it?]])
 
 									local field = getFieldAt(getRootPart().Position)
 									local nearest = nil
-									local flying = nil
 
-									if cfg.autofarm.farmcombococonuts then
-										local comboamount = cfg.autofarm.comboamount
-										local comboamount2 = tracked.comboamount
-										local ok = comboamount == 0 or not comboamount2
-
-										if not ok then
-											local time = comboamount2.time
-											ok = os.clock() - time > 30 or comboamount2.amount < comboamount
-										end
-
-										if ok then
-											for k in pairs(tracked.combococonuts) do
-												if getFieldAt(k.Position) == field then
-													local distance = distanceTo(k.Position, true)
-
-													if not nearest or distance < nearest.d then
-														nearest = { d = distance, v = k }
-													end
-												end
-											end
-
-											if nearest then
-												local nearestTarget = nearest.v
-
-												if comboamount ~= 0 then
-													tracked.comboamount = {
-														time = os.clock(),
-														amount = nearestTarget.Name == true and nearestTarget.Points or tonumber(string.match(nearestTarget.GuiAttach.Gui.TextLabel.Text, "%d+")) or 1,
-													}
-												end
-
-												flying = true
-												flyTo(nearestTarget, "combococonuts")
-											end
-										end
-									end
-
-
-									if not flying and not (not cfg.detected.fastcoconuttween or not cfg.autofarm.farmcoconuts and (not cfg.convert.coconut or not (cfg.convert.coconutAt <= localPlayer.CoreStats.Pollen.Value / localPlayer.CoreStats.Capacity.Value * 100))) then
+									if not (not cfg.detected.fastcoconuttween or not cfg.autofarm.farmcoconuts and (not cfg.convert.coconut or not (cfg.convert.coconutAt <= localPlayer.CoreStats.Pollen.Value / localPlayer.CoreStats.Capacity.Value * 100))) then
 										for k in pairs(tracked.coconuts) do
 											local start = k.Name == true and k.Start or k.Transparency
 
@@ -68187,6 +68810,39 @@ Are you sure you want to enable it?]])
 			end
 
 			watchDupedTokens(cfg.autofarm.farmdupedtokens or cfg.autoquest.dupedtokens)
+			comboController.installObserver = function(self)
+				if self.observesRemote or self.observerInstalled then return end
+				local ok = pcall(function()
+					local fn = require(ReplicatedStorage.LocalFX).ClientRun
+					if not isfunctionhooked(fn) then
+						local original
+						original = hookfunction(fn, newcclosure(function(name, data, ...)
+							if type(data) == "table" and self:Managed() then pcall(function() self:Observe(name, data) end) end
+							return original(name, data, ...)
+						end))
+						tokenFilter.list[fn] = true
+					end
+					self.observerInstalled = true
+				end)
+				if not ok then self.status = "Combo FX observer unavailable" end
+			end
+			comboController.fieldFallback = function(position)
+				local best, height
+				for _, field in ipairs(workspace.FlowerZones:GetChildren()) do
+					if field:IsA("BasePart") then
+						local offset = field.CFrame:PointToObjectSpace(position)
+						if math.abs(offset.X) <= field.Size.X / 2 and math.abs(offset.Z) <= field.Size.Z / 2
+							and (not height or math.abs(offset.Y) < height) then best, height = field, math.abs(offset.Y) end
+					end
+				end
+				return best
+			end
+			comboController.atlasCatch = function(target, session)
+				return collectObject(target, nil, 0.5, true, true, false, nil, nil, session)
+			end
+			local atlasComboTargets = tracked.combococonuts
+			comboController.atlasTargets = function() return atlasComboTargets end
+			comboController:BuildMenu(controls.farming)
 			showerController:Start()
 			threads:Add("rbcHourlyInventory",function()
 				while cfg and state do
@@ -68197,6 +68853,7 @@ Are you sure you want to enable it?]])
 					task.wait(5)
 				end
 			end)
+			comboController:Start()
 			return
 		end
 	end
