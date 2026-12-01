@@ -2154,9 +2154,14 @@ end
 				return active
 			end
 
+			local MIN_FLAME_DIST = 1.5
+			local MAX_FLAME_DIST = 30
+			local MIN_FLAME_SIZE = 1.34
+			local REFRESH_LEAD_TIME = 1.5
+
 			function flameController:GetEffectiveRefreshAge(now)
 				local fuelOn = self:IsFlameFuelActive(now)
-				return fuelOn and 6.2 or 4.2, fuelOn
+				return fuelOn and 5.4 or 3.5, fuelOn
 			end
 
 			function flameController:ObserveAdded(child, now, existing)
@@ -2167,6 +2172,7 @@ end
 						spawnTime = (not existing) and (now or os.clock()) or false,
 						fuelAtSpawn = self:IsFlameFuelActive(now),
 						wasDark = false,
+						lastSize = nil,
 					}
 				end
 			end
@@ -2283,7 +2289,8 @@ end
 				local flameObj = isVirtual and value or key
 				if not flameObj then return nil end
 				if isVirtual then
-					if flameObj.Dark or type(flameObj.Size) ~= "number" or flameObj.Size <= 1.4 then return nil end
+					if flameObj.Dark or type(flameObj.Size) ~= "number" or flameObj.Size <= MIN_FLAME_SIZE then return nil end
+					if type(flameObj.ExpiresAt) == "number" and now >= flameObj.ExpiresAt then return nil end
 					local pos = flameObj.Position
 					if typeof(pos) ~= "Vector3" then return nil end
 					local record = self.meta[flameObj]
@@ -2295,16 +2302,21 @@ end
 						record.field = getFieldAt(pos)
 						record.fieldPos = pos
 					end
-					local totalSpan = estTotalLife or 6
-					local age
+					local totalSpan = estTotalLife or 5.0
+					local age, rem
 					if type(flameObj.SpawnTime) == "number" then
 						age = math.max(0, now - flameObj.SpawnTime)
 					elseif type(flameObj.ExpiresAt) == "number" then
 						age = math.max(0, totalSpan - math.max(0, flameObj.ExpiresAt - now))
 					else
-						age = math.max(0, totalSpan - math.max(1, tonumber(flameObj.T) or totalSpan))
+						age = math.max(0, totalSpan - math.max(0, tonumber(flameObj.T) or totalSpan))
 					end
-					return pos, age, record.field, flameObj
+					if type(flameObj.ExpiresAt) == "number" then
+						rem = math.max(0, flameObj.ExpiresAt - now)
+					else
+						rem = math.max(0, totalSpan - age)
+					end
+					return pos, age, record.field, flameObj, rem
 				end
 
 				if typeof(flameObj) == "Instance" and not flameObj.Parent then
@@ -2314,7 +2326,11 @@ end
 				if not okPos or typeof(pos) ~= "Vector3" then return nil end
 				local record = self.meta[flameObj]
 				if not record then
-					record = { spawnTime = type(value) == "number" and value or false, wasDark = false }
+					record = {
+						spawnTime = type(value) == "number" and value or false,
+						fuelAtSpawn = self:IsFlameFuelActive(now),
+						wasDark = false,
+					}
 					self.meta[flameObj] = record
 				elseif record.spawnTime == nil and type(value) == "number" then
 					record.spawnTime = value
@@ -2325,21 +2341,41 @@ end
 					record.pf = pf
 				end
 				if not pf then return nil end
-				local okValid, sizeVal = pcall(function()
+				local okRead, sizeVal, isDark = pcall(function()
 					local s = pf.Size.Keypoints[1].Value
 					local g = pf.Color.Keypoints[1].Value.G
-					if g <= 0.2 then
-						record.wasDark = true
-						return nil
-					end
-					if s <= 1.4 then
-						return nil
-					end
-					return s
+					return s, (g <= 0.2)
 				end)
-				if not okValid or not sizeVal then
+				if not okRead or type(sizeVal) ~= "number" then
 					return nil
 				end
+				if isDark then
+					record.wasDark = true
+					record.lastSize = sizeVal
+					return nil
+				end
+				if sizeVal <= MIN_FLAME_SIZE then
+					record.lastSize = sizeVal
+					return nil
+				end
+
+				local totalSpan = record.fuelAtSpawn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or estTotalLife or 5.0)
+				local pfRem = (sizeVal < 1.74) and math.max(0, 1 + (sizeVal - 1.4) / 0.07) or nil
+				local estRem = pfRem or totalSpan
+				if record.wasDark
+					or (record.lastSize and sizeVal > record.lastSize + 0.03)
+					or (pfRem and type(record.spawnTime) == "number" and (now - record.spawnTime) + pfRem > totalSpan + 1.5) then
+					record.wasDark = false
+					record.fuelAtSpawn = self:IsFlameFuelActive(now)
+					totalSpan = record.fuelAtSpawn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or estTotalLife or 5.0)
+					estRem = pfRem or totalSpan
+					record.spawnTime = now - math.max(0, totalSpan - estRem)
+					if tracked and tracked.flames and type(tracked.flames[flameObj]) == "number" then
+						tracked.flames[flameObj] = record.spawnTime
+					end
+				end
+				record.lastSize = sizeVal
+
 				if not record.fieldPos or math.abs(pos.X - record.fieldPos.X) > 2 or math.abs(pos.Z - record.fieldPos.Z) > 2 or (record.field and not record.field.Parent) then
 					record.field = getFieldAt(pos)
 					record.fieldPos = pos
@@ -2348,23 +2384,20 @@ end
 				if type(record.spawnTime) == "number" then
 					age = math.max(0, now - record.spawnTime)
 				else
-					local totalSpan = estTotalLife or 6
-					local estRem = 1 + math.clamp((sizeVal - 1.4) / 0.35, 0, 1) * (totalSpan - 1)
 					age = math.max(0, totalSpan - estRem)
 				end
-				return pos, age, record.field, flameObj
+				local spanRem = math.max(0, totalSpan - age)
+				local rem = pfRem and math.min(spanRem, pfRem) or spanRem
+				return pos, age, record.field, flameObj, rem
 			end
 
 			function flameController:SelectTarget(rootPos, field, now)
 				if not rootPos or not field or not tracked or not tracked.flames then
 					return nil, false, "idle"
 				end
-				local maxRange = 30
 				local refreshAge, fuelOn = self:GetEffectiveRefreshAge(now)
 				local estTotalLife = fuelOn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or 5.0)
-				local hasFreshInRange = false
 				local bestReady = nil
-				local bestFallback = nil
 				local stale = nil
 
 				for key, value in pairs(tracked.flames) do
@@ -2372,23 +2405,20 @@ end
 						stale = stale or {}
 						stale[#stale + 1] = key
 					else
-						local pos, age, flameField, flameObj = self:InspectFlame(key, value, now, estTotalLife)
+						local pos, age, flameField, flameObj, rem = self:InspectFlame(key, value, now, estTotalLife)
 						if pos and flameField == field then
 							local dx = pos.X - rootPos.X
 							local dz = pos.Z - rootPos.Z
 							local dist = math.sqrt(dx * dx + dz * dz)
-							if dist < maxRange then
-								if age < refreshAge then
-									hasFreshInRange = true
-								end
-								if dist > 4 then
-									if age >= refreshAge then
-										if not bestReady or age > bestReady.age + 0.15 or (math.abs(age - bestReady.age) <= 0.15 and dist < bestReady.dist) then
-											bestReady = { key = key, obj = flameObj, pos = pos, age = age, dist = dist }
-										end
-									end
-									if not bestFallback or dist < bestFallback.dist then
-										bestFallback = { key = key, obj = flameObj, pos = pos, age = age, dist = dist }
+							if dist > MIN_FLAME_DIST and dist < MAX_FLAME_DIST then
+								local effectiveRem = rem or math.max(0, estTotalLife - age)
+								if age >= refreshAge or effectiveRem <= REFRESH_LEAD_TIME then
+									if not bestReady
+										or effectiveRem < bestReady.rem - 0.15
+										or (math.abs(effectiveRem - bestReady.rem) <= 0.15
+											and (age > bestReady.age + 0.15
+												or (math.abs(age - bestReady.age) <= 0.15 and dist < bestReady.dist))) then
+										bestReady = { key = key, obj = flameObj, pos = pos, age = age, rem = effectiveRem, dist = dist }
 									end
 								end
 							end
@@ -2406,7 +2436,7 @@ end
 				if bestReady then
 					return bestReady, false, "refresh"
 				end
-				return bestFallback, hasFreshInRange, bestFallback and "face" or "idle"
+				return nil, false, "idle"
 			end
 
 			function flameController:Step(now)
@@ -2417,7 +2447,7 @@ end
 					return
 				end
 				if not cfg.autofarm or not cfg.autofarm.enabled or not state or state.stop or state.stopface
-					or (state.activityStatus ~= nil and state.activityStatus ~= 1)
+					or state.activityStatus == 2
 					or (comboController and comboController.active)
 					or (showerController and showerController.active)
 					or (mondoHop and mondoHop.active) then
@@ -2461,14 +2491,16 @@ end
 				local estTotalLife = fuelOn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or 5.0)
 
 				if targetEntry and targetEntry.key and tracked.flames[targetEntry.key] ~= nil and (currentClock - self.lastScanTime) < 0.05 then
-					local pos, age, flameField = self:InspectFlame(targetEntry.key, tracked.flames[targetEntry.key], currentClock, estTotalLife)
+					local pos, age, flameField, _, rem = self:InspectFlame(targetEntry.key, tracked.flames[targetEntry.key], currentClock, estTotalLife)
 					if pos and flameField == field then
 						local dx = pos.X - rootPos.X
 						local dz = pos.Z - rootPos.Z
 						local dist = math.sqrt(dx * dx + dz * dz)
-						if dist > 4 and dist < 30 and not (modeLabel == "face" and age >= refreshAge) then
+						local effectiveRem = rem or math.max(0, estTotalLife - age)
+						if dist > MIN_FLAME_DIST and dist < MAX_FLAME_DIST and (age >= refreshAge or effectiveRem <= REFRESH_LEAD_TIME) then
 							targetEntry.pos = pos
 							targetEntry.age = age
+							targetEntry.rem = effectiveRem
 							targetEntry.dist = dist
 							useCached = true
 						end
@@ -2478,19 +2510,12 @@ end
 				if not useCached then
 					targetEntry, stopDig, modeLabel = self:SelectTarget(rootPos, field, currentClock)
 					self.currentTarget = targetEntry
-					self.cachedStopDig = stopDig == true
+					self.cachedStopDig = false
 					self.cachedModeLabel = modeLabel
 					self.lastScanTime = currentClock
 				end
 
-				self.stopDig = (stopDig == true)
-				if self.stopDig then
-					self.ownedStopDig = true
-					state.stopdig = true
-				elseif self.ownedStopDig then
-					self.ownedStopDig = false
-					state.stopdig = nil
-				end
+				self:ReleaseOwnedStopDig()
 
 				if not targetEntry or not targetEntry.pos then
 					self:ZeroTorque()
@@ -2590,19 +2615,19 @@ do
 				if flameController and flameController.SetEnabled then
 					flameController:SetEnabled(enabled)
 				end
-			end, "face", "optimalflames", { Tooltip = "Faces and refreshes expiring flames at optimal age (4.2s normal / 6.2s with Flame Fuel) using high-torque BodyGyro + Auto-Dig refresh sync." })
+			end, "face", "optimalflames", { Tooltip = "Faces and refreshes expiring flames at optimal age (3.5s normal / 5.4s with Flame Fuel, or <=1.5s remaining) using high-torque BodyGyro without stalling Auto-Dig." })
 
 	assert(cfg.face.optimalflames == true and cfg.face.fires == false and cfg.face.refresh == false and cfg.face.flamemigrated == true, "face migration failed")
 	assert(#addedSwitches == 1 and addedSwitches[1].name == "Optimal Flame Refreshing" and addedSwitches[1].cat == "face" and addedSwitches[1].key == "optimalflames", "Optimal Flame Refreshing UI registration mismatch")
 
-	-- Refresh age normal (4.2s) vs Flame Fuel (6.2s)
+	-- Refresh age normal (3.5s) vs Flame Fuel (5.4s)
 	buffs["Flame Fuel"] = nil
 	local rNormal, fuelOff = flameController:GetEffectiveRefreshAge(now)
-	assert(math.abs(rNormal - 4.2) < 1e-6 and fuelOff == false, "Normal refresh age should be 4.2")
+	assert(math.abs(rNormal - 3.5) < 1e-6 and fuelOff == false, "Normal refresh age should be 3.5")
 	buffs["Flame Fuel"] = true
 	now += 0.5
 	local rFuel, fuelOn = flameController:GetEffectiveRefreshAge(now)
-	assert(math.abs(rFuel - 6.2) < 1e-6 and fuelOn == true, "Flame Fuel refresh age should be 6.2")
+	assert(math.abs(rFuel - 5.4) < 1e-6 and fuelOn == true, "Flame Fuel refresh age should be 5.4")
 	buffs["Flame Fuel"] = nil
 
 	-- Create flames in workspace (for inspect & tracking)
@@ -2617,33 +2642,84 @@ do
 	end
 
 	rootPart.Position = Vector3.new(0, 14, 0)
-	local tooClose = makeFlame(Vector3.new(3, 14, 0), 0.8, 2.0, now - 4.5) -- <= 4 studs, ignored
+	local tooClose = makeFlame(Vector3.new(1, 14, 0), 0.8, 2.0, now - 4.5) -- <= 1.5 studs, ignored
 	local tooFar = makeFlame(Vector3.new(35, 14, 0), 0.8, 2.0, now - 4.5) -- >= 30 studs, ignored
 	local darkFlame = makeFlame(Vector3.new(12, 14, 0), 0.15, 2.0, now - 4.5) -- G<=0.2 dark, ignored
-	local freshFlame = makeFlame(Vector3.new(0, 14, -15), 0.8, 2.0, now - 1.0) -- age 1.0 < 4.2 -> stopdig=true
+	local deadSizeFlame = makeFlame(Vector3.new(10, 14, 0), 0.8, 1.34, now - 4.5) -- Size<=1.34, ignored
+	local freshFlame = makeFlame(Vector3.new(0, 14, -15), 0.8, 2.0, now - 1.0) -- age 1.0 < 3.5 -> no BodyGyro lock, zero Auto-Dig stall
 
 	flameController:SetEnabled(true)
-	assert(state.stopdig == true, "Fresh flame did not set state.stopdig = true")
+	assert(state.stopdig == nil, "Fresh flame must not set state.stopdig = true")
+	assert(not flameController.facingActive and hum.AutoRotate == true, "Fresh flame should not engage BodyGyro facing")
+
+	-- Close-range ready flame (1.5 < dist <= 4) IS refreshed instead of ignored
+	local closeReady = makeFlame(Vector3.new(2.5, 14, 0), 0.8, 1.42, now - 3.8)
+	flameController:Step(now + 0.1)
+	assert(flameController.facingActive == true and flameController.currentTarget and flameController.currentTarget.obj == closeReady, "Did not target ready close-range flame inside 4 studs")
+	tracked.flames[closeReady] = nil
+	closeReady:Destroy()
+	flameController:InvalidateTarget()
+
+	-- Flame becomes ready at >= 3.5s -> BodyGyro activates WITHOUT stalling Auto-Dig, prioritizes soonest-expiring ready flame
+	now += 2.6 -- freshFlame age = 3.6s (>= 3.5)
+	local olderFlame = makeFlame(Vector3.new(18, 14, 0), 0.8, 1.44, now - 4.4) -- rem = 0.6s < freshFlame.rem
+	flameController:Step(now)
+	assert(state.stopdig == nil, "Ready flame must keep state.stopdig == nil for Auto-Dig")
 	assert(flameController.facingActive == true and hum.AutoRotate == false, "Did not activate BodyGyro facing or suppress AutoRotate")
 	local gyro = rootPart:FindFirstChildOfClass("BodyGyro")
 	assert(gyro and gyro.P == 20000 and gyro.D == 400 and gyro.MaxTorque.Y == math.huge, "BodyGyro parameters mismatch")
+	assert(flameController.currentTarget and flameController.currentTarget.obj == olderFlame, "Did not prioritize soonest-expiring ready flame")
 
-	-- Flame expires to >= 4.2s -> stopdig released to nil so Auto-Dig refreshes it, and selects oldest-expiring flame
-	now += 3.5 -- freshFlame age = 4.5s (>= 4.2)
-	local olderFlame = makeFlame(Vector3.new(18, 14, 0), 0.8, 2.0, now - 5.1) -- age 5.1 > 4.5
+	-- Sub-1.4 size (1.36 > 1.34) remains refreshable before dying completely
+	local sub14Flame = makeFlame(Vector3.new(-16, 14, 0), 0.8, 1.36, now - 4.7)
+	flameController:InvalidateTarget()
+	flameController:Step(now + 0.01)
+	assert(flameController.currentTarget and flameController.currentTarget.obj == sub14Flame, "Sub-1.4 size flame (1.36) should still be targeted until <= 1.34")
+	tracked.flames[sub14Flame] = nil
+	sub14Flame:Destroy()
+	flameController:InvalidateTarget()
+	flameController:Step(now + 0.02)
+	assert(flameController.currentTarget and flameController.currentTarget.obj == olderFlame, "Expected olderFlame as currentTarget")
+
+	-- In-place refresh unlock: PF.Size jumps up inside 0.05s scan cache -> spawnTime resets & switches off refreshed flame immediately
+	olderFlame.PF.Size = NumberSequence.new(1.42)
+	flameController:Step(now + 0.03)
+	olderFlame.PF.Size = NumberSequence.new(1.68)
+	now += 0.04 -- still within 0.05s of lastScanTime when cache hit runs
 	flameController:Step(now)
-	assert(state.stopdig == nil, "Ready flame did not clear state.stopdig for refresh")
-	assert(flameController.currentTarget and flameController.currentTarget.obj == olderFlame, "Did not prioritize oldest-expiring ready flame")
+	assert(type(tracked.flames[olderFlame]) == "number" and (now - tracked.flames[olderFlame]) < 0.25, "In-place PF.Size jump did not reset stale spawnTime")
+	assert(flameController.currentTarget and flameController.currentTarget.obj == freshFlame, "Refreshed flame stayed locked instead of switching to next ready flame")
+
+	-- Short-life 4.0s flame (<3.5s age, PF.Size=1.41 => pfRem~1.14s <= 1.5s) is ready before burning out
+	tracked.flames[olderFlame] = nil
+	local shortFlame = makeFlame(Vector3.new(-12, 14, 0), 0.8, 1.41, now - 2.6)
+	flameController:InvalidateTarget()
+	flameController:Step(now + 0.01)
+	assert(flameController.currentTarget and flameController.currentTarget.obj == shortFlame, "Short 4s flame with <=1.5s PF remaining was not targeted early")
+	tracked.flames[shortFlame] = nil
+	shortFlame:Destroy()
+	flameController:InvalidateTarget()
+	flameController:Step(now + 0.02)
+
+	-- Active field mob/quest farming (activityStatus == 3) keeps facing active; hive convert (2) pauses it
+	state.activityStatus = 3
+	flameController:Step(now + 0.06)
+	assert(flameController.facingActive == true, "flameController should remain active during field farming activityStatus == 3")
+	state.activityStatus = 2
+	flameController:Step(now + 0.08)
+	assert(flameController.facingActive == false and hum.AutoRotate == true, "flameController did not pause during hive conversion activityStatus == 2")
+	state.activityStatus = 1
+	flameController:Step(now + 0.1)
 
 	-- Shift Lock rotates rootPart.CFrame when not climbing, skips when climbing
 	cfg.face.shiftlock = true
 	local origCf = CFrame.new(rootPart.Position, Vector3.new(0, 14, 10))
 	rootPart.CFrame = origCf
 	hum.humState = Enum.HumanoidStateType.Climbing
-	flameController:Step(now + 0.06)
+	flameController:Step(now + 0.16)
 	assert(rootPart.CFrame == origCf, "Shift Lock overwrote rootPart.CFrame while climbing")
 	hum.humState = Enum.HumanoidStateType.Running
-	flameController:Step(now + 0.12)
+	flameController:Step(now + 0.22)
 	assert(rootPart.CFrame ~= origCf, "Shift Lock did not rotate rootPart.CFrame when standing")
 	cfg.face.shiftlock = false
 
@@ -2659,13 +2735,13 @@ do
 	assert(not rootPart:FindFirstChildOfClass("BodyGyro"), "Shutdown did not destroy BodyGyro")
 	assert(next(RunService.bound) == nil, "Shutdown did not unbind RenderStep")
 
-	-- Dark & far/close flames don't activate stopdig on re-enable
+	-- Dark & far/close/dead-size flames don't activate stopdig or facing on re-enable
 	tracked.flames[freshFlame] = nil
 	tracked.flames[olderFlame] = nil
 	tracked.flames[emaFlame] = nil
 	emaFlame:Destroy()
 	flameController:SetEnabled(true)
-	assert(state.stopdig == nil and not flameController.facingActive, "Dark/out-of-range flames should not engage facing")
+	assert(state.stopdig == nil and not flameController.facingActive, "Dark/out-of-range/dead flames should not engage facing or stopdig")
 	-- Respawn safety: Character == nil during BindToRenderStep Step must not yield or error
 	localPlayer.Character = nil
 	flameController:Step(now + 0.2)
@@ -2674,7 +2750,7 @@ do
 	flameController:SetEnabled(false)
 	assert(hum.AutoRotate == true, "SetEnabled(false) did not restore AutoRotate")
 
-	print("PASS: Section C (Optimal Flame Refreshing, Flame Fuel 6.2s, dark/range exclusion, AutoRotate, Shift Lock, EMA, Shutdown)")
+	print("PASS: Section C (Optimal Flame Refreshing, 3.5s/5.4s, <=1.5s rem, in-place reset, no stopdig stall, status 3/2, Shift Lock, EMA)")
 end
 
 -- =========================================================================

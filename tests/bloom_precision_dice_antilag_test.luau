@@ -402,13 +402,35 @@ end
 
 function gatheringPriorities:HasActivePrecisionTargets()
 	if not cfg or not cfg.autofarm or cfg.autofarm.precisionupkeep == false or not currentField then return false end
+	local mode, marks = "refresh", 0
+	if self.PrecisionMode then
+		mode, marks = self:PrecisionMode()
+	end
+	local markOnly = mode == "mark"
+	local bloomStem, bloomRange = nil, nil
+	if markOnly and marks >= 3 and self.BloomTarget then
+		local bloomOpts = (self.activeOptions and self.activeOptions.blooms ~= nil) and self.activeOptions or { blooms = cfg.autofarm.farmblooms }
+		bloomStem = self:BloomTarget(bloomOpts)
+		bloomRange = bloomStem and self.bloomRange or nil
+	end
 	local nowClock = os.clock()
+	local groupTouched = nil
+	if markOnly then
+		groupTouched = {}
+		for k, pm in pairs(tracked.precise2) do
+			local gid = type(pm) == "table" and (pm.Group or tracked.precisegroup[k])
+			if gid ~= nil and pm.Touched then groupTouched[gid] = true end
+		end
+	end
 	for id, entry in pairs(tracked.precise2) do
 		if type(entry) ~= "table" or (type(entry.ExpiresAt) == "number" and nowClock > entry.ExpiresAt) then
 			tracked.precise2[id] = nil
 			tracked.precisegroup[id] = nil
 		elseif not entry.Touched and not (touchedMarks and touchedMarks[entry]) and entry.Position then
-			if (not getFieldAt or getFieldAt(entry.Position) == currentField)
+			local gid = entry.Group or tracked.precisegroup[id]
+			if (not markOnly or entry.Mark or (gid ~= nil and groupTouched[gid]))
+				and (not bloomStem or (bloomStem.Position - entry.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(entry.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(entry.Position)) then
 				return true
 			end
@@ -416,7 +438,10 @@ function gatheringPriorities:HasActivePrecisionTargets()
 	end
 	for k in pairs(tracked.precise) do
 		if not self:IsCrosshairIgnoredOrDone(k) and not (touchedMarks and touchedMarks[k]) and k.Position then
-			if (not getFieldAt or getFieldAt(k.Position) == currentField)
+			local isPurple = k.BrickColor and k.BrickColor.Name == "Alder"
+			if (not markOnly or isPurple)
+				and (not bloomStem or (bloomStem.Position - k.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(k.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(k.Position)) then
 				return true
 			end
@@ -981,6 +1006,105 @@ do
  }}
  buff=nil
  buffs.Precision={Text={Text="x9"},Percent={Size={Y={Scale=0.8}}}}
+		local function physicalCrosshairDoneAt(pos)
+			if not pos or not tracked.precise then return false end
+			for part in pairs(tracked.precise) do
+				if part and part.Parent and part.Position then
+					local dx, dz = part.Position.X - pos.X, part.Position.Z - pos.Z
+					if dx * dx + dz * dz <= 12.25 then
+						local bc = part.BrickColor and part.BrickColor.Name or ""
+						if bc ~= "Flint" and gatheringPriorities:IsCrosshairIgnoredOrDone(part) then
+							return true
+						end
+					end
+				end
+			end
+			return false
+		end
+
+		local function precisionPassedCenter(prevPos, curPos, targetPos, radiusSq)
+			local dx, dz = targetPos.X - curPos.X, targetPos.Z - curPos.Z
+			local curSq = dx * dx + dz * dz
+			if curSq <= radiusSq then return true, math.sqrt(curSq) end
+			if prevPos then
+				local sx, sz = curPos.X - prevPos.X, curPos.Z - prevPos.Z
+				local segLenSq = sx * sx + sz * sz
+				if segLenSq > 1e-6 then
+					local t = math.clamp(((targetPos.X - prevPos.X) * sx + (targetPos.Z - prevPos.Z) * sz) / segLenSq, 0, 1)
+					local cx = prevPos.X + sx * t - targetPos.X
+					local cz = prevPos.Z + sz * t - targetPos.Z
+					if cx * cx + cz * cz <= radiusSq then
+						return true, math.sqrt(curSq)
+					end
+				end
+			end
+			return false, math.sqrt(curSq)
+		end
+
+		local function canStepGoal(goal, options, avoidMap)
+			if comboController and comboController.BlocksMove and comboController:BlocksMove(goal) then return false end
+			if fieldPositionPolicy and fieldPositionPolicy.StrictAllowed and not fieldPositionPolicy:StrictAllowed(goal) then return false end
+			if options.area and fieldPositionPolicy and fieldPositionPolicy.Allowed and not fieldPositionPolicy:Allowed(goal, options) then return false end
+			if getFieldAt and not (options.ignorefield and getFieldAt(goal) or not options.ignorefield and getFieldAt(goal) == currentField) then return false end
+			if avoidMap and isPathClear and isPathClear(goal, avoidMap) then return false end
+			if options.rbc and isPathClear and isPathClear(goal, rbcSafety:Hazards(currentField), true, true) then return false end
+			return true
+		end
+
+		local function sprintThroughPrecisionPoint(targetPos, options, avoidMap, isDoneFn, requireReady, deadline)
+			local prevRoot, passGoal, lastGoal = nil, nil, nil
+			local nextMove, bestDist = 0, math.huge
+			local progressAt = os.clock()
+			while os.clock() < deadline do
+				if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "stop"
+				end
+				if options.rbc and gatheringPriorities:ShouldPreempt() then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "preempt"
+				end
+				if requireReady and cfg.autofarm.precisionupkeep ~= false and state.activityStatus == 1 and not gatheringPriorities:PrecisionReady() then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "unready"
+				end
+				if isDoneFn() then
+					return "done"
+				end
+				local root = getRootPart().Position
+				local point = Vector3.new(targetPos.X, root.Y, targetPos.Z)
+				if comboController:BlocksMove(point) or (options.rbc and isPathClear(point, rbcSafety:Hazards(currentField), true, true)) then
+					return "aborted"
+				end
+				local passed, d = precisionPassedCenter(prevRoot, root, point, 3.24)
+				if passed or (bestDist <= 2.4 and d > bestDist + 0.15) then
+					return "passed"
+				end
+				if d < bestDist - 0.15 then
+					bestDist = d
+					progressAt = os.clock()
+				elseif d <= 3.2 and os.clock() - progressAt >= 0.25 then
+					return "stuck"
+				end
+				prevRoot = root
+				if not passGoal and d <= 3.5 and d > 0.25 then
+					local dir = Vector3.new(point.X - root.X, 0, point.Z - root.Z)
+					local cand = point + dir.Unit * 2.5
+					passGoal = canStepGoal(cand, options, avoidMap) and cand or point
+				end
+				local moveGoal = passGoal or point
+				local goalChanged = not lastGoal or (moveGoal - lastGoal).Magnitude > 0.5
+				if goalChanged or os.clock() >= nextMove then
+					getHumanoid():MoveTo(moveGoal)
+					if smoothMovement then smoothMovement.goal = moveGoal end
+					lastGoal = moveGoal
+					nextMove = os.clock() + 0.18
+				end
+				if not RunService.Heartbeat:Wait() then break end
+			end
+			return "timeout"
+		end
+
  		local function collectPreciseSet(firstTarget, options, isTracked)
 			options = options or {}
 			if fieldPositionPolicy and fieldPositionPolicy.ReleaseIdle then fieldPositionPolicy:ReleaseIdle() end
@@ -996,21 +1120,6 @@ do
 					if t.Position then sweepAvoid[t.Position] = nil end
 				end
 				if next(sweepAvoid) == nil then sweepAvoid = nil end
-			end
-			local function physicalCrosshairDoneAt(pos)
-				if not pos or not tracked.precise then return false end
-				for part in pairs(tracked.precise) do
-					if part and part.Parent and part.Position then
-						local dx, dz = part.Position.X - pos.X, part.Position.Z - pos.Z
-						if dx * dx + dz * dz <= 12.25 then
-							local bc = part.BrickColor and part.BrickColor.Name or ""
-							if bc ~= "Flint" and gatheringPriorities:IsCrosshairIgnoredOrDone(part) then
-								return true
-							end
-						end
-					end
-				end
-				return false
 			end
 			local function isDone(target, startColor)
 				if isTracked then
@@ -1090,59 +1199,23 @@ do
 				local currentGroup = isTracked and (current.Group or tracked.precisegroup[current.ID]) or nil
 				if currentGroup ~= nil then activeGroup = currentGroup end
 				local startColor = (not isTracked and current.BrickColor and current.BrickColor.Name) or nil
-				local targetDeadline = os.clock() + 2.2
-				local nextMove = 0
-				local arrivedAt = nil
-				local aborted = false
-				while os.clock() < targetDeadline and os.clock() < sweepDeadline do
-					if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
-						smoothMovement.goal = nil
-						return true
-					end
-					if isDone(current, startColor) then break end
-					local root = getRootPart().Position
-					local point = Vector3.new(current.Position.X, root.Y, current.Position.Z)
-					if comboController:BlocksMove(point) or (options.rbc and isPathClear(point, rbcSafety:Hazards(currentField), true, true)) then
-						aborted = true
-						break
-					end
-					local d = distanceTo(point, true)
-					if d <= 3.0 then
-						if not arrivedAt then arrivedAt = os.clock() end
-						if os.clock() - arrivedAt >= 0.30 then
-							if isTracked then current.Touched = true end
-							break
-						end
-					else
-						arrivedAt = nil
-					end
-					if os.clock() >= nextMove then
-						getHumanoid():MoveTo(point)
-						nextMove = os.clock() + 0.08
-					end
-					if not RunService.Heartbeat:Wait() then break end
+				local targetDeadline = math.min(sweepDeadline, os.clock() + 2.2)
+				local outcome = sprintThroughPrecisionPoint(current.Position, options, sweepAvoid, function()
+					return isDone(current, startColor)
+				end, false, targetDeadline)
+				if outcome == "stop" or outcome == "preempt" then
+					return true
 				end
-				local doneNow = (not aborted) and (isDone(current, startColor) or arrivedAt ~= nil)
-				if doneNow then
+				if outcome == "done" or outcome == "passed" then
+					if isTracked then current.Touched = true end
 					completedCount += 1
 					touchedMarks[current] = os.clock() + 5.5
 				else
 					touchedMarks[current] = os.clock() + 0.5
 				end
 				current = pickNext(activeGroup, completedCount)
-				if not current and completedCount < 3 and os.clock() < sweepDeadline then
-					local staggerDeadline = math.min(sweepDeadline, os.clock() + 0.55)
-					while not current and os.clock() < staggerDeadline do
-						if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
-							smoothMovement.goal = nil
-							return true
-						end
-						if not RunService.Heartbeat:Wait() then break end
-						current = pickNext(activeGroup, completedCount)
-					end
-				end
 			end
-			smoothMovement.goal = nil
+			if smoothMovement then smoothMovement.goal = nil end
 			return true
 		end
 
@@ -1150,7 +1223,7 @@ do
  collectPreciseSet(tracked.precise2[101],{},true)
  assert(tracked.precise2[101].Touched and tracked.precise2[102].Touched and tracked.precise2[103].Touched,"collectPreciseSet abandoned part of the 3-target FEID group")
 
- -- 5b. Physical collectPreciseSet turns "Lime green" on touch, ignores stale crosshair avoid & opts.range=40, and waits through spawn stagger!
+ -- 5b. Physical collectPreciseSet turns "Lime green" without 0.55s freeze; staggered spawn is picked immediately via PrecisionUpkeep
  state.precise=false
  tracked.precise2={}; tracked.precisegroup={}; touchedMarks={}
  local phys1={ClassName="Part",Parent={},Position=vector(10,3,0),BrickColor={Name="Red flip/flop"}}
@@ -1160,15 +1233,21 @@ do
  rootPos=vector(0,3,0); stepPos=rootPos; currentGoal=nil
  local spawned3=false
  local stepCount=0
+ local stalledTicks=0
+ local sweepActive=false
  local clockVal=100
  local origClock=os.clock
  os.clock=function()return clockVal end
  RunService.Heartbeat.Wait=function()
   stepCount+=1
   clockVal+=0.03
+  local prevPos=rootPos
   if currentGoal then
    local d=vector(currentGoal.X-rootPos.X,0,currentGoal.Z-rootPos.Z)
    if d.Magnitude>1.5 then rootPos=rootPos+d.Unit*1.5 else rootPos=vector(currentGoal.X,3,currentGoal.Z) end
+  end
+  if sweepActive and vector(rootPos.X-prevPos.X,0,rootPos.Z-prevPos.Z).Magnitude<0.1 then
+   stalledTicks+=1
   end
   -- Stagger phys3 spawn 3 ticks (~0.09s) after phys2 gets activated:
   if phys2.BrickColor.Name=="Lime green" and not spawned3 then
@@ -1187,10 +1266,27 @@ do
   end
   return true
  end
+ sweepActive=true
  collectPreciseSet(phys1,{range=40,origin=vector(0,3,0),avoid={[phys2]=7,[phys3]=7}},false)
+ sweepActive=false
+ assert(stalledTicks==0,"collectPreciseSet paused/stalled instead of sprinting cleanly")
+ assert(phys1.BrickColor.Name=="Lime green" and phys2.BrickColor.Name=="Lime green","initial physical crosshairs failed")
+ local guard=0
+ while phys3.BrickColor.Name~="Lime green" and guard<80 do
+  guard+=1
+  local _,nxt=gatheringPriorities:PrecisionUpkeep({})
+  if nxt then
+   sweepActive=true
+   collectPreciseSet(nxt,{},false)
+   sweepActive=false
+  else
+   RunService.Heartbeat.Wait()
+  end
+ end
+ assert(stalledTicks==0,"staggered PrecisionUpkeep sweep stalled during movement")
  assert(phys1.BrickColor.Name=="Lime green" and phys2.BrickColor.Name=="Lime green" and phys3.BrickColor.Name=="Lime green","physical collectPreciseSet failed on green transition / range=40 / avoid / spawn stagger")
 
- -- 5c. Tracked collectPreciseSet where Touch NEVER fires completes all 3 via center-dwell fallback!
+ -- 5c. Tracked collectPreciseSet completes all 3 via zero-dwell pass-through (<0.75s, no 0.30s freeze)
  tracked.precise={}; touchedMarks={}
  local noTouch1={ID=301,Position=vector(8,3,0),Mark=false,Group="dwellSet",Touched=false}
  local noTouch2={ID=302,Position=vector(16,3,0),Mark=false,Group="dwellSet",Touched=false}
@@ -1198,6 +1294,7 @@ do
  tracked.precise2={[301]=noTouch1,[302]=noTouch2,[303]=noTouch3}
  tracked.precisegroup={[301]="dwellSet",[302]="dwellSet",[303]="dwellSet"}
  rootPos=vector(0,3,0); currentGoal=nil
+ local passStartClock=clockVal
  RunService.Heartbeat.Wait=function()
   clockVal+=0.05
   if currentGoal then
@@ -1208,7 +1305,8 @@ do
  end
  collectPreciseSet(noTouch1,{},true)
  os.clock=origClock
- assert(noTouch1.Touched and noTouch2.Touched and noTouch3.Touched,"center-dwell fallback did not complete all 3 targets")
+ assert(noTouch1.Touched and noTouch2.Touched and noTouch3.Touched,"zero-dwell pass-through did not complete all 3 targets")
+ assert(clockVal-passStartClock<0.75,string.format("precision pass-through dwelled inside crosshairs (%.2fs)",clockVal-passStartClock))
 end
 
 print("PASS: ultra bloom focus, 3-mark precision cooperation, Smooth Dice booster, and Ultra Anti-Lag migration")

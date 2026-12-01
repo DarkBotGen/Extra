@@ -588,13 +588,35 @@ end
 
 function gatheringPriorities:HasActivePrecisionTargets()
 	if not cfg or not cfg.autofarm or cfg.autofarm.precisionupkeep == false or not currentField then return false end
+	local mode, marks = "refresh", 0
+	if self.PrecisionMode then
+		mode, marks = self:PrecisionMode()
+	end
+	local markOnly = mode == "mark"
+	local bloomStem, bloomRange = nil, nil
+	if markOnly and marks >= 3 and self.BloomTarget then
+		local bloomOpts = (self.activeOptions and self.activeOptions.blooms ~= nil) and self.activeOptions or { blooms = cfg.autofarm.farmblooms }
+		bloomStem = self:BloomTarget(bloomOpts)
+		bloomRange = bloomStem and self.bloomRange or nil
+	end
 	local nowClock = os.clock()
+	local groupTouched = nil
+	if markOnly then
+		groupTouched = {}
+		for k, pm in pairs(tracked.precise2) do
+			local gid = type(pm) == "table" and (pm.Group or tracked.precisegroup[k])
+			if gid ~= nil and pm.Touched then groupTouched[gid] = true end
+		end
+	end
 	for id, entry in pairs(tracked.precise2) do
 		if type(entry) ~= "table" or (type(entry.ExpiresAt) == "number" and nowClock > entry.ExpiresAt) then
 			tracked.precise2[id] = nil
 			tracked.precisegroup[id] = nil
 		elseif not entry.Touched and not (touchedMarks and touchedMarks[entry]) and entry.Position then
-			if (not getFieldAt or getFieldAt(entry.Position) == currentField)
+			local gid = entry.Group or tracked.precisegroup[id]
+			if (not markOnly or entry.Mark or (gid ~= nil and groupTouched[gid]))
+				and (not bloomStem or (bloomStem.Position - entry.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(entry.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(entry.Position)) then
 				return true
 			end
@@ -602,7 +624,10 @@ function gatheringPriorities:HasActivePrecisionTargets()
 	end
 	for k in pairs(tracked.precise) do
 		if not self:IsCrosshairIgnoredOrDone(k) and not (touchedMarks and touchedMarks[k]) and k.Position then
-			if (not getFieldAt or getFieldAt(k.Position) == currentField)
+			local isPurple = k.BrickColor and k.BrickColor.Name == "Alder"
+			if (not markOnly or isPurple)
+				and (not bloomStem or (bloomStem.Position - k.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(k.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(k.Position)) then
 				return true
 			end

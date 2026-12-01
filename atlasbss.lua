@@ -10285,7 +10285,6 @@ local function walkTo(target, timeout, range)
 		end
 		if inCurrentField and range == 0 and state.activityStatus == 1 and cfg and cfg.autofarm and cfg.autofarm.precisionupkeep ~= false
 			and gatheringPriorities and gatheringPriorities.HasActivePrecisionTargets and gatheringPriorities:HasActivePrecisionTargets() then
-			pcall(function() getHumanoid():Move(Vector3.zero, false) end)
 			connections:Cancel("movetofinished")
 			return
 		end
@@ -49510,13 +49509,35 @@ end
 
 function gatheringPriorities:HasActivePrecisionTargets()
 	if not cfg or not cfg.autofarm or cfg.autofarm.precisionupkeep == false or not currentField then return false end
+	local mode, marks = "refresh", 0
+	if self.PrecisionMode then
+		mode, marks = self:PrecisionMode()
+	end
+	local markOnly = mode == "mark"
+	local bloomStem, bloomRange = nil, nil
+	if markOnly and marks >= 3 and self.BloomTarget then
+		local bloomOpts = (self.activeOptions and self.activeOptions.blooms ~= nil) and self.activeOptions or { blooms = cfg.autofarm.farmblooms }
+		bloomStem = self:BloomTarget(bloomOpts)
+		bloomRange = bloomStem and self.bloomRange or nil
+	end
 	local nowClock = os.clock()
+	local groupTouched = nil
+	if markOnly then
+		groupTouched = {}
+		for k, pm in pairs(tracked.precise2) do
+			local gid = type(pm) == "table" and (pm.Group or tracked.precisegroup[k])
+			if gid ~= nil and pm.Touched then groupTouched[gid] = true end
+		end
+	end
 	for id, entry in pairs(tracked.precise2) do
 		if type(entry) ~= "table" or (type(entry.ExpiresAt) == "number" and nowClock > entry.ExpiresAt) then
 			tracked.precise2[id] = nil
 			tracked.precisegroup[id] = nil
 		elseif not entry.Touched and not (touchedMarks and touchedMarks[entry]) and entry.Position then
-			if (not getFieldAt or getFieldAt(entry.Position) == currentField)
+			local gid = entry.Group or tracked.precisegroup[id]
+			if (not markOnly or entry.Mark or (gid ~= nil and groupTouched[gid]))
+				and (not bloomStem or (bloomStem.Position - entry.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(entry.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(entry.Position)) then
 				return true
 			end
@@ -49524,7 +49545,10 @@ function gatheringPriorities:HasActivePrecisionTargets()
 	end
 	for k in pairs(tracked.precise) do
 		if not self:IsCrosshairIgnoredOrDone(k) and not (touchedMarks and touchedMarks[k]) and k.Position then
-			if (not getFieldAt or getFieldAt(k.Position) == currentField)
+			local isPurple = k.BrickColor and k.BrickColor.Name == "Alder"
+			if (not markOnly or isPurple)
+				and (not bloomStem or (bloomStem.Position - k.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(k.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(k.Position)) then
 				return true
 			end
@@ -49698,7 +49722,7 @@ function gatheringPriorities:Precise(opts,upkeep)
 							if upkeep and opts.range and opts.origin and (opts.origin-k.Position).Magnitude>=opts.range then continue end
 							name = k.BrickColor.Name
 
-							if not (self:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
+							if not (gatheringPriorities:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
 								isPurpleMark = name == "Alder"
 								preciseKind = standInPrecise and "Precise Convert" or isPurpleMark and preciseMarkActive and not scorchingStarAura and "Precise Purple" or (not preciseMarkActive or scorchingStarAura) and "Precise"
 
@@ -51228,7 +51252,7 @@ end
 							preciseCount += 1
 							name = k.BrickColor.Name
 
-							if not (self:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
+							if not (gatheringPriorities:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
 								isPurpleMark = name == "Alder"
 								preciseKind = standInPrecise and "Precise Convert" or isPurpleMark and preciseMarkActive and not scorchingStarAura and "Precise Purple" or (not preciseMarkActive or scorchingStarAura) and "Precise"
 
@@ -52657,7 +52681,7 @@ end
 									preciseCount += 1
 									name = k.BrickColor.Name
 
-									if not (name == "Flint" or touchedMarks[k]) then
+									if not (gatheringPriorities:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
 										isPurpleMark = name == "Alder"
 										preciseKind = standInPrecise and "Precise Convert" or isPurpleMark and preciseMarkActive and not scorchingStarAura and "Precise Purple" or (not preciseMarkActive or scorchingStarAura) and "Precise"
 
@@ -54104,7 +54128,7 @@ end
 						preciseCount += 1
 						name = k.BrickColor.Name
 
-						if not (name == "Flint" or touchedMarks[k]) then
+						if not (gatheringPriorities:IsCrosshairIgnoredOrDone(k) or touchedMarks[k]) then
 							isPurpleMark = name == "Alder"
 							preciseKind = standInPrecise and "Precise Convert" or isPurpleMark and preciseMarkActive and not scorchingStarAura and "Precise Purple" or (not preciseMarkActive or scorchingStarAura) and "Precise"
 
@@ -55746,106 +55770,201 @@ end
 			return nodePositions, nodeEdges
 		end
 
-		local function dodgePrecise(preciseMark, options)
-			if not options.avoid then
-				options.avoid = {}
-			end
-
-			local avoid = options.avoid
-
-			for k in pairs(tracked.precise) do
-				if k.BrickColor.Name == "Red flip/flop" then
-					avoid[k] = 10
-				end
-			end
-
-			state.break1 = nil
-			local nodes, links = buildAvoidGrid(avoid,options.area)
-			local position2 = preciseMark.Position
-			local path = findPath(getRootPart().Position, position2, false, nodes, links)
-			local now = os.clock()
-
-			if not path then
-				logger.warn("No path to precise found")
-				touchedMarks[preciseMark] = os.clock() + 3
-				return true
-			end
-
-			for i, waypoint in ipairs(path) do
-				if not (not state.break1 and getHumanoid().Health ~= 0) then
-					break
-				end
-				local arriveDist = (i == #path) and 2.5 or 5
-				local nextMove = 0
-				gatheringPriorities.activeWaypoint=waypoint.Position
-				if i < #path then smoothMovement:MoveTo(waypoint.Position) end
-
-				while distanceTo(waypoint.Position, true) > arriveDist do
-					if options.rbc and gatheringPriorities:ShouldPreempt() then return true end
-					if state.stop or comboController.active or showerController.active or comboController:BlocksMove(waypoint.Position) then return true end
-					if i == #path and os.clock() >= nextMove then
-						getHumanoid():MoveTo(waypoint.Position)
-						nextMove = os.clock() + 0.12
-					end
-					if not RunService.Heartbeat:Wait() then
-						break
-					end
-
-					if cfg.autofarm.precisionupkeep~=false and state.activityStatus==1 and not gatheringPriorities:PrecisionReady() then
-						touchedMarks[preciseMark]=os.clock()+0.25; smoothMovement.goal = nil; return true
-					end
-					if gatheringPriorities:IsCrosshairIgnoredOrDone(preciseMark) then
-						touchedMarks[preciseMark] = os.clock() + 5.5
-						smoothMovement.goal = nil
-						return true
-					end
-					if os.clock() - now > 4 then
-						touchedMarks[preciseMark] = os.clock() + 3
-						smoothMovement.goal = nil
-
-						return true
+		local function physicalCrosshairDoneAt(pos)
+			if not pos or not tracked.precise then return false end
+			for part in pairs(tracked.precise) do
+				if part and part.Parent and part.Position then
+					local dx, dz = part.Position.X - pos.X, part.Position.Z - pos.Z
+					if dx * dx + dz * dz <= 12.25 then
+						local bc = part.BrickColor and part.BrickColor.Name or ""
+						if bc ~= "Flint" and gatheringPriorities:IsCrosshairIgnoredOrDone(part) then
+							return true
+						end
 					end
 				end
 			end
+			return false
+		end
 
-			local landDeadline = os.clock() + 1.2
-			local nextLandMove = 0
-			local arrivedAt = nil
-			while not gatheringPriorities:IsCrosshairIgnoredOrDone(preciseMark) and os.clock() < landDeadline do
-				if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then break end
-				if options.rbc and gatheringPriorities:ShouldPreempt() then break end
-				if cfg.autofarm.precisionupkeep ~= false and state.activityStatus == 1 and not gatheringPriorities:PrecisionReady() then
-					touchedMarks[preciseMark] = os.clock() + 0.25
-					smoothMovement.goal = nil
-					return true
-				end
-				local rootPos = getRootPart().Position
-				local targetPt = Vector3.new(preciseMark.Position.X, rootPos.Y, preciseMark.Position.Z)
-				if comboController:BlocksMove(targetPt) then break end
-				local d = distanceTo(targetPt, true)
-				if d <= 3.0 then
-					if not arrivedAt then arrivedAt = os.clock() end
-					if os.clock() - arrivedAt >= 0.30 then
-						touchedMarks[preciseMark] = os.clock() + 5.5
-						smoothMovement.goal = nil
-						return true
+		local function precisionPassedCenter(prevPos, curPos, targetPos, radiusSq)
+			local dx, dz = targetPos.X - curPos.X, targetPos.Z - curPos.Z
+			local curSq = dx * dx + dz * dz
+			if curSq <= radiusSq then return true, math.sqrt(curSq) end
+			if prevPos then
+				local sx, sz = curPos.X - prevPos.X, curPos.Z - prevPos.Z
+				local segLenSq = sx * sx + sz * sz
+				if segLenSq > 1e-6 then
+					local t = math.clamp(((targetPos.X - prevPos.X) * sx + (targetPos.Z - prevPos.Z) * sz) / segLenSq, 0, 1)
+					local cx = prevPos.X + sx * t - targetPos.X
+					local cz = prevPos.Z + sz * t - targetPos.Z
+					if cx * cx + cz * cz <= radiusSq then
+						return true, math.sqrt(curSq)
 					end
-				else
-					arrivedAt = nil
 				end
-				if os.clock() >= nextLandMove then
-					if d > 1.5 then
-						getHumanoid():MoveTo(targetPt)
-					end
-					nextLandMove = os.clock() + 0.12
+			end
+			return false, math.sqrt(curSq)
+		end
+
+		local function canStepGoal(goal, options, avoidMap)
+			if comboController and comboController.BlocksMove and comboController:BlocksMove(goal) then return false end
+			if fieldPositionPolicy and fieldPositionPolicy.StrictAllowed and not fieldPositionPolicy:StrictAllowed(goal) then return false end
+			if options.area and fieldPositionPolicy and fieldPositionPolicy.Allowed and not fieldPositionPolicy:Allowed(goal, options) then return false end
+			if getFieldAt and not (options.ignorefield and getFieldAt(goal) or not options.ignorefield and getFieldAt(goal) == currentField) then return false end
+			if avoidMap and isPathClear and isPathClear(goal, avoidMap) then return false end
+			if options.rbc and isPathClear and isPathClear(goal, rbcSafety:Hazards(currentField), true, true) then return false end
+			return true
+		end
+
+		local function sprintThroughPrecisionPoint(targetPos, options, avoidMap, isDoneFn, requireReady, deadline)
+			local prevRoot, passGoal, lastGoal = nil, nil, nil
+			local nextMove, bestDist = 0, math.huge
+			local progressAt = os.clock()
+			while os.clock() < deadline do
+				if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "stop"
+				end
+				if options.rbc and gatheringPriorities:ShouldPreempt() then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "preempt"
+				end
+				if requireReady and cfg.autofarm.precisionupkeep ~= false and state.activityStatus == 1 and not gatheringPriorities:PrecisionReady() then
+					if smoothMovement then smoothMovement.goal = nil end
+					return "unready"
+				end
+				if isDoneFn() then
+					return "done"
+				end
+				local root = getRootPart().Position
+				local point = Vector3.new(targetPos.X, root.Y, targetPos.Z)
+				if comboController:BlocksMove(point) or (options.rbc and isPathClear(point, rbcSafety:Hazards(currentField), true, true)) then
+					return "aborted"
+				end
+				local passed, d = precisionPassedCenter(prevRoot, root, point, 3.24)
+				if passed or (bestDist <= 2.4 and d > bestDist + 0.15) then
+					return "passed"
+				end
+				if d < bestDist - 0.15 then
+					bestDist = d
+					progressAt = os.clock()
+				elseif d <= 3.2 and os.clock() - progressAt >= 0.25 then
+					return "stuck"
+				end
+				prevRoot = root
+				if not passGoal and d <= 3.5 and d > 0.25 then
+					local dir = Vector3.new(point.X - root.X, 0, point.Z - root.Z)
+					local cand = point + dir.Unit * 2.5
+					passGoal = canStepGoal(cand, options, avoidMap) and cand or point
+				end
+				local moveGoal = passGoal or point
+				local goalChanged = not lastGoal or (moveGoal - lastGoal).Magnitude > 0.5
+				if goalChanged or os.clock() >= nextMove then
+					getHumanoid():MoveTo(moveGoal)
+					if smoothMovement then smoothMovement.goal = moveGoal end
+					lastGoal = moveGoal
+					nextMove = os.clock() + 0.18
 				end
 				if not RunService.Heartbeat:Wait() then break end
 			end
+			return "timeout"
+		end
 
-			touchedMarks[preciseMark] = os.clock() + (gatheringPriorities:IsCrosshairIgnoredOrDone(preciseMark) and 5.5 or 3)
-			smoothMovement.goal = nil
-
+		local function runPurpleMarkPass(target, options, isTracked)
+			options = options or {}
+			if fieldPositionPolicy and fieldPositionPolicy.ReleaseIdle then fieldPositionPolicy:ReleaseIdle() end
+			if smoothMovement then smoothMovement.roam = nil end
+			local avoid = options.avoid and table.clone(options.avoid) or {}
+			avoid[target] = nil
+			if target.Position then avoid[target.Position] = nil end
+			if isTracked then
+				for _, pm in pairs(tracked.precise2) do
+					if not pm.Mark and not pm.Touched and not touchedMarks[pm] and pm.Position then
+						avoid[pm.Position] = avoid[pm.Position] or 7
+					end
+				end
+			else
+				for k in pairs(tracked.precise) do
+					if k ~= target and k.BrickColor and k.BrickColor.Name == "Red flip/flop" then
+						avoid[k] = avoid[k] or 7
+					end
+				end
+			end
+			local function isDone()
+				if isTracked then
+					return tracked.precise2[target.ID] ~= target or target.Touched == true
+						or physicalCrosshairDoneAt(target.Position)
+				end
+				return gatheringPriorities:IsCrosshairIgnoredOrDone(target)
+			end
+			state.break1 = nil
+			local position2 = target.Position
+			local straightClear = not isPathClear(position2, avoid)
+				and not (options.rbc and isPathClear(position2, rbcSafety:Hazards(currentField), true, true))
+			local path = straightClear and { { Position = position2 } }
+				or findPath(getRootPart().Position, position2, false, buildAvoidGrid(avoid, options.area))
+			if not path then
+				logger.warn("No path to precise found")
+				touchedMarks[target] = os.clock() + 0.5
+				if smoothMovement then smoothMovement.goal = nil end
+				return true
+			end
+			local deadline = os.clock() + 4
+			for i, waypoint in ipairs(path) do
+				if state.break1 or getHumanoid().Health <= 0 then break end
+				if i < #path then
+					gatheringPriorities.activeWaypoint = waypoint.Position
+					local lastWpMove = 0
+					while distanceTo(waypoint.Position, true) > 5 and os.clock() < deadline do
+						if options.rbc and gatheringPriorities:ShouldPreempt() then
+							if smoothMovement then smoothMovement.goal = nil end
+							return true
+						end
+						if state.stop or comboController.active or showerController.active or comboController:BlocksMove(waypoint.Position) then
+							if smoothMovement then smoothMovement.goal = nil end
+							return true
+						end
+						if cfg.autofarm.precisionupkeep ~= false and state.activityStatus == 1 and not gatheringPriorities:PrecisionReady() then
+							touchedMarks[target] = os.clock() + 0.25
+							if smoothMovement then smoothMovement.goal = nil end
+							return true
+						end
+						if isDone() then
+							touchedMarks[target] = os.clock() + 5.5
+							if smoothMovement then smoothMovement.goal = nil end
+							return true
+						end
+						if os.clock() >= lastWpMove then
+							if smoothMovement and smoothMovement.MoveTo then
+								smoothMovement:MoveTo(waypoint.Position)
+							else
+								getHumanoid():MoveTo(waypoint.Position)
+							end
+							lastWpMove = os.clock() + 0.25
+						end
+						if not RunService.Heartbeat:Wait() then break end
+					end
+				else
+					local outcome = sprintThroughPrecisionPoint(waypoint.Position, options, avoid, isDone, true, deadline)
+					if outcome == "unready" then
+						touchedMarks[target] = os.clock() + 0.25
+						return true
+					elseif outcome == "done" or outcome == "passed" then
+						if isTracked then target.Touched = true end
+						touchedMarks[target] = os.clock() + 5.5
+						if smoothMovement then smoothMovement.goal = nil end
+						return true
+					elseif outcome == "stop" or outcome == "preempt" then
+						return true
+					end
+				end
+			end
+			touchedMarks[target] = os.clock() + (isDone() and 5.5 or 0.5)
+			if smoothMovement then smoothMovement.goal = nil end
 			return true
+		end
+
+		local function dodgePrecise(preciseMark, options)
+			return runPurpleMarkPass(preciseMark, options, false)
 		end
 
 		local function followPrecise(startMark, options)
@@ -55907,106 +56026,7 @@ end
 		end
 
 		local function dodgeMarks(mark, options)
-			if not options.avoid then
-				options.avoid = {}
-			end
-
-			local avoid = options.avoid
-
-			for _, preciseMark in pairs(tracked.precise2) do
-				if not preciseMark.Mark and not preciseMark.Touched and not touchedMarks[preciseMark] then
-					avoid[preciseMark.Position] = 10
-				end
-			end
-
-			state.break1 = nil
-			local nodes, links = buildAvoidGrid(avoid,options.area)
-			local position2 = mark.Position
-			local path = findPath(getRootPart().Position, position2, false, nodes, links)
-			local now = os.clock()
-
-			if not path then
-				logger.warn("No path to precise found")
-				touchedMarks[mark] = os.clock() + 3
-				return true
-			end
-
-			for i, waypoint in ipairs(path) do
-				if not (not state.break1 and getHumanoid().Health ~= 0) then
-					break
-				end
-				local arriveDist = (i == #path) and 2.5 or 5
-				local nextMove = 0
-				gatheringPriorities.activeWaypoint=waypoint.Position
-				if i < #path then smoothMovement:MoveTo(waypoint.Position) end
-
-				while distanceTo(waypoint.Position, true) > arriveDist do
-					if options.rbc and gatheringPriorities:ShouldPreempt() then return true end
-					if state.stop or comboController.active or showerController.active or comboController:BlocksMove(waypoint.Position) then return true end
-					if i == #path and os.clock() >= nextMove then
-						getHumanoid():MoveTo(waypoint.Position)
-						nextMove = os.clock() + 0.12
-					end
-					if not RunService.Heartbeat:Wait() then
-						break
-					end
-
-					if cfg.autofarm.precisionupkeep~=false and state.activityStatus==1 and not gatheringPriorities:PrecisionReady() then
-						touchedMarks[mark]=os.clock()+0.25;return true
-					end
-					if tracked.precise2[mark.ID] ~= mark or mark.Touched then
-						touchedMarks[mark] = os.clock() + 3
-						smoothMovement.goal = nil
-						return true
-					end
-					if os.clock() - now > 4 then
-						touchedMarks[mark] = os.clock() + 3
-						smoothMovement.goal = nil
-
-						return true
-					end
-				end
-			end
-
-			local landDeadline = os.clock() + 1.2
-			local nextLandMove = 0
-			local arrivedAt = nil
-			while tracked.precise2[mark.ID] == mark and not mark.Touched and os.clock() < landDeadline do
-				if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then break end
-				if options.rbc and gatheringPriorities:ShouldPreempt() then break end
-				if cfg.autofarm.precisionupkeep ~= false and state.activityStatus == 1 and not gatheringPriorities:PrecisionReady() then
-					touchedMarks[mark] = os.clock() + 0.25
-					smoothMovement.goal = nil
-					return true
-				end
-				local rootPos = getRootPart().Position
-				local targetPt = Vector3.new(mark.Position.X, rootPos.Y, mark.Position.Z)
-				if comboController:BlocksMove(targetPt) then break end
-				local d = distanceTo(targetPt, true)
-				if d <= 3.0 then
-					if not arrivedAt then arrivedAt = os.clock() end
-					if os.clock() - arrivedAt >= 0.30 then
-						mark.Touched = true
-						touchedMarks[mark] = os.clock() + 5.5
-						smoothMovement.goal = nil
-						return true
-					end
-				else
-					arrivedAt = nil
-				end
-				if os.clock() >= nextLandMove then
-					if d > 1.5 then
-						getHumanoid():MoveTo(targetPt)
-					end
-					nextLandMove = os.clock() + 0.12
-				end
-				if not RunService.Heartbeat:Wait() then break end
-			end
-
-			touchedMarks[mark] = os.clock() + ((mark.Touched or tracked.precise2[mark.ID] ~= mark) and 5.5 or 3)
-			smoothMovement.goal = nil
-
-			return true
+			return runPurpleMarkPass(mark, options, true)
 		end
 
 		local function followMarks(startMark, options)
@@ -56184,21 +56204,6 @@ end
 				end
 				if next(sweepAvoid) == nil then sweepAvoid = nil end
 			end
-			local function physicalCrosshairDoneAt(pos)
-				if not pos or not tracked.precise then return false end
-				for part in pairs(tracked.precise) do
-					if part and part.Parent and part.Position then
-						local dx, dz = part.Position.X - pos.X, part.Position.Z - pos.Z
-						if dx * dx + dz * dz <= 12.25 then
-							local bc = part.BrickColor and part.BrickColor.Name or ""
-							if bc ~= "Flint" and gatheringPriorities:IsCrosshairIgnoredOrDone(part) then
-								return true
-							end
-						end
-					end
-				end
-				return false
-			end
 			local function isDone(target, startColor)
 				if isTracked then
 					return tracked.precise2[target.ID] ~= target or target.Touched == true
@@ -56277,59 +56282,23 @@ end
 				local currentGroup = isTracked and (current.Group or tracked.precisegroup[current.ID]) or nil
 				if currentGroup ~= nil then activeGroup = currentGroup end
 				local startColor = (not isTracked and current.BrickColor and current.BrickColor.Name) or nil
-				local targetDeadline = os.clock() + 2.2
-				local nextMove = 0
-				local arrivedAt = nil
-				local aborted = false
-				while os.clock() < targetDeadline and os.clock() < sweepDeadline do
-					if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
-						smoothMovement.goal = nil
-						return true
-					end
-					if isDone(current, startColor) then break end
-					local root = getRootPart().Position
-					local point = Vector3.new(current.Position.X, root.Y, current.Position.Z)
-					if comboController:BlocksMove(point) or (options.rbc and isPathClear(point, rbcSafety:Hazards(currentField), true, true)) then
-						aborted = true
-						break
-					end
-					local d = distanceTo(point, true)
-					if d <= 3.0 then
-						if not arrivedAt then arrivedAt = os.clock() end
-						if os.clock() - arrivedAt >= 0.30 then
-							if isTracked then current.Touched = true end
-							break
-						end
-					else
-						arrivedAt = nil
-					end
-					if os.clock() >= nextMove then
-						getHumanoid():MoveTo(point)
-						nextMove = os.clock() + 0.08
-					end
-					if not RunService.Heartbeat:Wait() then break end
+				local targetDeadline = math.min(sweepDeadline, os.clock() + 2.2)
+				local outcome = sprintThroughPrecisionPoint(current.Position, options, sweepAvoid, function()
+					return isDone(current, startColor)
+				end, false, targetDeadline)
+				if outcome == "stop" or outcome == "preempt" then
+					return true
 				end
-				local doneNow = (not aborted) and (isDone(current, startColor) or arrivedAt ~= nil)
-				if doneNow then
+				if outcome == "done" or outcome == "passed" then
+					if isTracked then current.Touched = true end
 					completedCount += 1
 					touchedMarks[current] = os.clock() + 5.5
 				else
 					touchedMarks[current] = os.clock() + 0.5
 				end
 				current = pickNext(activeGroup, completedCount)
-				if not current and completedCount < 3 and os.clock() < sweepDeadline then
-					local staggerDeadline = math.min(sweepDeadline, os.clock() + 0.55)
-					while not current and os.clock() < staggerDeadline do
-						if state.stop or comboController.active or showerController.active or getHumanoid().Health <= 0 then
-							smoothMovement.goal = nil
-							return true
-						end
-						if not RunService.Heartbeat:Wait() then break end
-						current = pickNext(activeGroup, completedCount)
-					end
-				end
 			end
-			smoothMovement.goal = nil
+			if smoothMovement then smoothMovement.goal = nil end
 			return true
 		end
 
@@ -56686,9 +56655,14 @@ end
 				return active
 			end
 
+			local MIN_FLAME_DIST = 1.5
+			local MAX_FLAME_DIST = 30
+			local MIN_FLAME_SIZE = 1.34
+			local REFRESH_LEAD_TIME = 1.5
+
 			function flameController:GetEffectiveRefreshAge(now)
 				local fuelOn = self:IsFlameFuelActive(now)
-				return fuelOn and 6.2 or 4.2, fuelOn
+				return fuelOn and 5.4 or 3.5, fuelOn
 			end
 
 			function flameController:ObserveAdded(child, now, existing)
@@ -56699,6 +56673,7 @@ end
 						spawnTime = (not existing) and (now or os.clock()) or false,
 						fuelAtSpawn = self:IsFlameFuelActive(now),
 						wasDark = false,
+						lastSize = nil,
 					}
 				end
 			end
@@ -56815,7 +56790,8 @@ end
 				local flameObj = isVirtual and value or key
 				if not flameObj then return nil end
 				if isVirtual then
-					if flameObj.Dark or type(flameObj.Size) ~= "number" or flameObj.Size <= 1.4 then return nil end
+					if flameObj.Dark or type(flameObj.Size) ~= "number" or flameObj.Size <= MIN_FLAME_SIZE then return nil end
+					if type(flameObj.ExpiresAt) == "number" and now >= flameObj.ExpiresAt then return nil end
 					local pos = flameObj.Position
 					if typeof(pos) ~= "Vector3" then return nil end
 					local record = self.meta[flameObj]
@@ -56827,16 +56803,21 @@ end
 						record.field = getFieldAt(pos)
 						record.fieldPos = pos
 					end
-					local totalSpan = estTotalLife or 6
-					local age
+					local totalSpan = estTotalLife or 5.0
+					local age, rem
 					if type(flameObj.SpawnTime) == "number" then
 						age = math.max(0, now - flameObj.SpawnTime)
 					elseif type(flameObj.ExpiresAt) == "number" then
 						age = math.max(0, totalSpan - math.max(0, flameObj.ExpiresAt - now))
 					else
-						age = math.max(0, totalSpan - math.max(1, tonumber(flameObj.T) or totalSpan))
+						age = math.max(0, totalSpan - math.max(0, tonumber(flameObj.T) or totalSpan))
 					end
-					return pos, age, record.field, flameObj
+					if type(flameObj.ExpiresAt) == "number" then
+						rem = math.max(0, flameObj.ExpiresAt - now)
+					else
+						rem = math.max(0, totalSpan - age)
+					end
+					return pos, age, record.field, flameObj, rem
 				end
 
 				if typeof(flameObj) == "Instance" and not flameObj.Parent then
@@ -56846,7 +56827,11 @@ end
 				if not okPos or typeof(pos) ~= "Vector3" then return nil end
 				local record = self.meta[flameObj]
 				if not record then
-					record = { spawnTime = type(value) == "number" and value or false, wasDark = false }
+					record = {
+						spawnTime = type(value) == "number" and value or false,
+						fuelAtSpawn = self:IsFlameFuelActive(now),
+						wasDark = false,
+					}
 					self.meta[flameObj] = record
 				elseif record.spawnTime == nil and type(value) == "number" then
 					record.spawnTime = value
@@ -56857,21 +56842,41 @@ end
 					record.pf = pf
 				end
 				if not pf then return nil end
-				local okValid, sizeVal = pcall(function()
+				local okRead, sizeVal, isDark = pcall(function()
 					local s = pf.Size.Keypoints[1].Value
 					local g = pf.Color.Keypoints[1].Value.G
-					if g <= 0.2 then
-						record.wasDark = true
-						return nil
-					end
-					if s <= 1.4 then
-						return nil
-					end
-					return s
+					return s, (g <= 0.2)
 				end)
-				if not okValid or not sizeVal then
+				if not okRead or type(sizeVal) ~= "number" then
 					return nil
 				end
+				if isDark then
+					record.wasDark = true
+					record.lastSize = sizeVal
+					return nil
+				end
+				if sizeVal <= MIN_FLAME_SIZE then
+					record.lastSize = sizeVal
+					return nil
+				end
+
+				local totalSpan = record.fuelAtSpawn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or estTotalLife or 5.0)
+				local pfRem = (sizeVal < 1.74) and math.max(0, 1 + (sizeVal - 1.4) / 0.07) or nil
+				local estRem = pfRem or totalSpan
+				if record.wasDark
+					or (record.lastSize and sizeVal > record.lastSize + 0.03)
+					or (pfRem and type(record.spawnTime) == "number" and (now - record.spawnTime) + pfRem > totalSpan + 1.5) then
+					record.wasDark = false
+					record.fuelAtSpawn = self:IsFlameFuelActive(now)
+					totalSpan = record.fuelAtSpawn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or estTotalLife or 5.0)
+					estRem = pfRem or totalSpan
+					record.spawnTime = now - math.max(0, totalSpan - estRem)
+					if tracked and tracked.flames and type(tracked.flames[flameObj]) == "number" then
+						tracked.flames[flameObj] = record.spawnTime
+					end
+				end
+				record.lastSize = sizeVal
+
 				if not record.fieldPos or math.abs(pos.X - record.fieldPos.X) > 2 or math.abs(pos.Z - record.fieldPos.Z) > 2 or (record.field and not record.field.Parent) then
 					record.field = getFieldAt(pos)
 					record.fieldPos = pos
@@ -56880,23 +56885,20 @@ end
 				if type(record.spawnTime) == "number" then
 					age = math.max(0, now - record.spawnTime)
 				else
-					local totalSpan = estTotalLife or 6
-					local estRem = 1 + math.clamp((sizeVal - 1.4) / 0.35, 0, 1) * (totalSpan - 1)
 					age = math.max(0, totalSpan - estRem)
 				end
-				return pos, age, record.field, flameObj
+				local spanRem = math.max(0, totalSpan - age)
+				local rem = pfRem and math.min(spanRem, pfRem) or spanRem
+				return pos, age, record.field, flameObj, rem
 			end
 
 			function flameController:SelectTarget(rootPos, field, now)
 				if not rootPos or not field or not tracked or not tracked.flames then
 					return nil, false, "idle"
 				end
-				local maxRange = 30
 				local refreshAge, fuelOn = self:GetEffectiveRefreshAge(now)
 				local estTotalLife = fuelOn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or 5.0)
-				local hasFreshInRange = false
 				local bestReady = nil
-				local bestFallback = nil
 				local stale = nil
 
 				for key, value in pairs(tracked.flames) do
@@ -56904,23 +56906,20 @@ end
 						stale = stale or {}
 						stale[#stale + 1] = key
 					else
-						local pos, age, flameField, flameObj = self:InspectFlame(key, value, now, estTotalLife)
+						local pos, age, flameField, flameObj, rem = self:InspectFlame(key, value, now, estTotalLife)
 						if pos and flameField == field then
 							local dx = pos.X - rootPos.X
 							local dz = pos.Z - rootPos.Z
 							local dist = math.sqrt(dx * dx + dz * dz)
-							if dist < maxRange then
-								if age < refreshAge then
-									hasFreshInRange = true
-								end
-								if dist > 4 then
-									if age >= refreshAge then
-										if not bestReady or age > bestReady.age + 0.15 or (math.abs(age - bestReady.age) <= 0.15 and dist < bestReady.dist) then
-											bestReady = { key = key, obj = flameObj, pos = pos, age = age, dist = dist }
-										end
-									end
-									if not bestFallback or dist < bestFallback.dist then
-										bestFallback = { key = key, obj = flameObj, pos = pos, age = age, dist = dist }
+							if dist > MIN_FLAME_DIST and dist < MAX_FLAME_DIST then
+								local effectiveRem = rem or math.max(0, estTotalLife - age)
+								if age >= refreshAge or effectiveRem <= REFRESH_LEAD_TIME then
+									if not bestReady
+										or effectiveRem < bestReady.rem - 0.15
+										or (math.abs(effectiveRem - bestReady.rem) <= 0.15
+											and (age > bestReady.age + 0.15
+												or (math.abs(age - bestReady.age) <= 0.15 and dist < bestReady.dist))) then
+										bestReady = { key = key, obj = flameObj, pos = pos, age = age, rem = effectiveRem, dist = dist }
 									end
 								end
 							end
@@ -56938,7 +56937,7 @@ end
 				if bestReady then
 					return bestReady, false, "refresh"
 				end
-				return bestFallback, hasFreshInRange, bestFallback and "face" or "idle"
+				return nil, false, "idle"
 			end
 
 			function flameController:Step(now)
@@ -56949,7 +56948,7 @@ end
 					return
 				end
 				if not cfg.autofarm or not cfg.autofarm.enabled or not state or state.stop or state.stopface
-					or (state.activityStatus ~= nil and state.activityStatus ~= 1)
+					or state.activityStatus == 2
 					or (comboController and comboController.active)
 					or (showerController and showerController.active)
 					or (mondoHop and mondoHop.active) then
@@ -56993,14 +56992,16 @@ end
 				local estTotalLife = fuelOn and (self.observedFuelLife or 7.0) or (self.observedNormalLife or 5.0)
 
 				if targetEntry and targetEntry.key and tracked.flames[targetEntry.key] ~= nil and (currentClock - self.lastScanTime) < 0.05 then
-					local pos, age, flameField = self:InspectFlame(targetEntry.key, tracked.flames[targetEntry.key], currentClock, estTotalLife)
+					local pos, age, flameField, _, rem = self:InspectFlame(targetEntry.key, tracked.flames[targetEntry.key], currentClock, estTotalLife)
 					if pos and flameField == field then
 						local dx = pos.X - rootPos.X
 						local dz = pos.Z - rootPos.Z
 						local dist = math.sqrt(dx * dx + dz * dz)
-						if dist > 4 and dist < 30 and not (modeLabel == "face" and age >= refreshAge) then
+						local effectiveRem = rem or math.max(0, estTotalLife - age)
+						if dist > MIN_FLAME_DIST and dist < MAX_FLAME_DIST and (age >= refreshAge or effectiveRem <= REFRESH_LEAD_TIME) then
 							targetEntry.pos = pos
 							targetEntry.age = age
+							targetEntry.rem = effectiveRem
 							targetEntry.dist = dist
 							useCached = true
 						end
@@ -57010,19 +57011,12 @@ end
 				if not useCached then
 					targetEntry, stopDig, modeLabel = self:SelectTarget(rootPos, field, currentClock)
 					self.currentTarget = targetEntry
-					self.cachedStopDig = stopDig == true
+					self.cachedStopDig = false
 					self.cachedModeLabel = modeLabel
 					self.lastScanTime = currentClock
 				end
 
-				self.stopDig = (stopDig == true)
-				if self.stopDig then
-					self.ownedStopDig = true
-					state.stopdig = true
-				elseif self.ownedStopDig then
-					self.ownedStopDig = false
-					state.stopdig = nil
-				end
+				self:ReleaseOwnedStopDig()
 
 				if not targetEntry or not targetEntry.pos then
 					self:ZeroTorque()
@@ -71334,7 +71328,7 @@ do
 				if flameController and flameController.SetEnabled then
 					flameController:SetEnabled(enabled)
 				end
-			end, "face", "optimalflames", { Tooltip = "Faces and refreshes expiring flames at optimal age (4.2s normal / 6.2s with Flame Fuel) using high-torque BodyGyro + Auto-Dig refresh sync." })
+			end, "face", "optimalflames", { Tooltip = "Faces and refreshes expiring flames at optimal age (3.5s normal / 5.4s with Flame Fuel, or <=1.5s remaining) using high-torque BodyGyro without stalling Auto-Dig." })
 			faceFolder.AddSwitch("Farm With Shift Lock", nil, "face", "shiftlock")
 			faceFolder.AddDropdown("Face Method", { "Shift Lock", "BodyGyro" }, nil, nil, "face", "method")
 			faceFolder.AddDropdown("Shift Lock Direction", { "North", "East", "South", "West" }, nil, nil, "face", "sldirection")

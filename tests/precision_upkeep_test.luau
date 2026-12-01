@@ -229,13 +229,35 @@ end
 
 function gatheringPriorities:HasActivePrecisionTargets()
 	if not cfg or not cfg.autofarm or cfg.autofarm.precisionupkeep == false or not currentField then return false end
+	local mode, marks = "refresh", 0
+	if self.PrecisionMode then
+		mode, marks = self:PrecisionMode()
+	end
+	local markOnly = mode == "mark"
+	local bloomStem, bloomRange = nil, nil
+	if markOnly and marks >= 3 and self.BloomTarget then
+		local bloomOpts = (self.activeOptions and self.activeOptions.blooms ~= nil) and self.activeOptions or { blooms = cfg.autofarm.farmblooms }
+		bloomStem = self:BloomTarget(bloomOpts)
+		bloomRange = bloomStem and self.bloomRange or nil
+	end
 	local nowClock = os.clock()
+	local groupTouched = nil
+	if markOnly then
+		groupTouched = {}
+		for k, pm in pairs(tracked.precise2) do
+			local gid = type(pm) == "table" and (pm.Group or tracked.precisegroup[k])
+			if gid ~= nil and pm.Touched then groupTouched[gid] = true end
+		end
+	end
 	for id, entry in pairs(tracked.precise2) do
 		if type(entry) ~= "table" or (type(entry.ExpiresAt) == "number" and nowClock > entry.ExpiresAt) then
 			tracked.precise2[id] = nil
 			tracked.precisegroup[id] = nil
 		elseif not entry.Touched and not (touchedMarks and touchedMarks[entry]) and entry.Position then
-			if (not getFieldAt or getFieldAt(entry.Position) == currentField)
+			local gid = entry.Group or tracked.precisegroup[id]
+			if (not markOnly or entry.Mark or (gid ~= nil and groupTouched[gid]))
+				and (not bloomStem or (bloomStem.Position - entry.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(entry.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(entry.Position)) then
 				return true
 			end
@@ -243,7 +265,10 @@ function gatheringPriorities:HasActivePrecisionTargets()
 	end
 	for k in pairs(tracked.precise) do
 		if not self:IsCrosshairIgnoredOrDone(k) and not (touchedMarks and touchedMarks[k]) and k.Position then
-			if (not getFieldAt or getFieldAt(k.Position) == currentField)
+			local isPurple = k.BrickColor and k.BrickColor.Name == "Alder"
+			if (not markOnly or isPurple)
+				and (not bloomStem or (bloomStem.Position - k.Position).Magnitude < bloomRange)
+				and (not getFieldAt or getFieldAt(k.Position) == currentField)
 				and not (comboController and comboController.BlocksMove and comboController:BlocksMove(k.Position)) then
 				return true
 			end
@@ -646,5 +671,209 @@ assert(not gatheringPriorities:ShouldPreempt(),"ordinary custom priority interru
 gatheringPriorities.precisionActive=false
 buff("x10",.64)
 assert(gatheringPriorities:ShouldPreempt(),"refresh did not preempt normal gathering before buff expiry")
+
+-- Verify HasActivePrecisionTargets ignores red crosshairs in "mark" mode (prevents walkPattern/convertHoney deadlock),
+-- honors active FEID groups and purple marks, and respects bloomRange when marks >= 3 + Bloom active.
+gatheringPriorities.precisionRefreshing = false
+buff("x10", 0.9)
+tracked.precisemark = {{}, {}, {}}
+tracked.precise = {[normal] = true}
+tracked.precise2 = {}; tracked.precisegroup = {}; touchedMarks = {}
+assert(not gatheringPriorities:HasActivePrecisionTargets(), "mark mode deadlocked on ignored red crosshair")
+tracked.precise[purple] = true
+assert(gatheringPriorities:HasActivePrecisionTargets(), "mark mode missed active purple mark")
+tracked.precise[purple] = nil
+local bloomStem = { Position = vector(0, 3, 0) }
+gatheringPriorities.bloomRange = 20
+function gatheringPriorities:BloomTarget(o) return o and o.blooms and bloomStem or nil end
+cfg.autofarm.farmblooms = true
+local farPurple = { Position = vector(30, 3, 0), BrickColor = { Name = "Alder" } }
+local nearPurple = { Position = vector(10, 3, 0), BrickColor = { Name = "Alder" } }
+tracked.precise = { [farPurple] = true }
+assert(not gatheringPriorities:HasActivePrecisionTargets(), "mark mode+3 marks+Bloom chased purple mark outside bloomRange")
+tracked.precise[nearPurple] = true
+assert(gatheringPriorities:HasActivePrecisionTargets(), "mark mode+3 marks+Bloom missed purple mark inside bloomRange")
+cfg.autofarm.farmblooms = false
+tracked.precise = {}; tracked.precise2 = {[11]=g1_touched,[12]={ID=12,Position=vector(35,3,0),Mark=false,Group="g1",Touched=false}}
+tracked.precisegroup = {[11]="g1",[12]="g1"}
+assert(gatheringPriorities:HasActivePrecisionTargets(), "mark mode ignored unfinished FEID group target")
+
+-- Verify runPurpleMarkPass (dodgePrecise / dodgeMarks): skips buildAvoidGrid when straight line is clear,
+-- uses 7-stud red crosshair avoid (not 10) when blocked, and passes straight through without 0.30s/1.2s dwell.
+do
+	local logger = { warn = function() end }
+	local buildCalls, lastAvoidSeen = 0, nil
+	local function realPathBlocked(target, avoidMap)
+		if typeof(target) ~= "Vector3" then return true end
+		local start = root.Position
+		local delta = target - start
+		local lenSq = delta.X * delta.X + delta.Y * delta.Y + (delta.Z or 0) * (delta.Z or 0)
+		for obj, rad in pairs(avoidMap or {}) do
+			if type(rad) == "number" then
+				local pt = typeof(obj) == "Vector3" and obj or (type(obj) == "table" and obj.Position)
+				if pt then
+					if (target - pt).Magnitude < rad then return true end
+					if lenSq > 1e-6 then
+						local dot = (pt.X - start.X) * delta.X + (pt.Y - start.Y) * delta.Y + ((pt.Z or 0) - (start.Z or 0)) * (delta.Z or 0)
+						local t = math.clamp(dot / lenSq, 0, 1)
+						local closest = start + delta * t
+						if (pt - closest).Magnitude < rad then return true end
+					end
+				end
+			end
+		end
+		return false
+	end
+	isPathClear = realPathBlocked
+	local function buildAvoidGrid(avoidMap)
+		buildCalls += 1
+		lastAvoidSeen = avoidMap
+		return {}, {}
+	end
+	local function findPath(_, dst)
+		return { { Position = vector(dst.X * 0.5, 3, 10) }, { Position = dst } }
+	end
+	local curGoal, wpMoves, dwellTicks = nil, 0, 0
+	local origMethodMoveTo = methods.MoveTo
+	methods.MoveTo = function(_, g) curGoal = g end
+	smoothMovement = {
+		MoveTo = function(self, g) wpMoves += 1; curGoal = g; self.goal = g end,
+	}
+	function RunService.Heartbeat:Wait()
+		now += 0.03
+		if curGoal then
+			local d = curGoal - root.Position
+			if d.Magnitude > 1.5 then
+				root.Position = root.Position + d.Unit * 1.5
+			else
+				root.Position = curGoal
+				dwellTicks += 1
+			end
+		end
+		return true
+	end
+	local function precisionPassedCenter(prevPos, curPos, targetPos, radiusSq)
+		local dx, dz = targetPos.X - curPos.X, targetPos.Z - curPos.Z
+		local curSq = dx * dx + dz * dz
+		if curSq <= radiusSq then return true, math.sqrt(curSq) end
+		if prevPos then
+			local sx, sz = curPos.X - prevPos.X, curPos.Z - prevPos.Z
+			local segLenSq = sx * sx + sz * sz
+			if segLenSq > 1e-6 then
+				local t = math.clamp(((targetPos.X - prevPos.X) * sx + (targetPos.Z - prevPos.Z) * sz) / segLenSq, 0, 1)
+				local cx = prevPos.X + sx * t - targetPos.X
+				local cz = prevPos.Z + sz * t - targetPos.Z
+				if cx * cx + cz * cz <= radiusSq then return true, math.sqrt(curSq) end
+			end
+		end
+		return false, math.sqrt(curSq)
+	end
+	local function canStepGoal(goal, opts2, avoidMap)
+		if comboController and comboController.BlocksMove and comboController:BlocksMove(goal) then return false end
+		if fieldPositionPolicy.StrictAllowed and not fieldPositionPolicy:StrictAllowed(goal) then return false end
+		if opts2.area and not fieldPositionPolicy:Allowed(goal, opts2) then return false end
+		if getFieldAt and not (opts2.ignorefield and getFieldAt(goal) or not opts2.ignorefield and getFieldAt(goal) == currentField) then return false end
+		if avoidMap and isPathClear(goal, avoidMap) then return false end
+		return true
+	end
+	local function sprintThroughPrecisionPoint(targetPos, opts2, avoidMap, isDoneFn, requireReady, deadline)
+		local prevRoot, passGoal, lastGoal = nil, nil, nil
+		local nextMove, bestDist, progressAt = 0, math.huge, os.clock()
+		while os.clock() < deadline do
+			if requireReady and not gatheringPriorities:PrecisionReady() then return "unready" end
+			if isDoneFn() then return "done" end
+			local rp = getRootPart().Position
+			local point = Vector3.new(targetPos.X, rp.Y, targetPos.Z)
+			local passed, d = precisionPassedCenter(prevRoot, rp, point, 3.24)
+			if passed or (bestDist <= 2.4 and d > bestDist + 0.15) then return "passed" end
+			if d < bestDist - 0.15 then bestDist = d; progressAt = os.clock()
+			elseif d <= 3.2 and os.clock() - progressAt >= 0.25 then return "stuck" end
+			prevRoot = rp
+			if not passGoal and d <= 3.5 and d > 0.25 then
+				local dir = Vector3.new(point.X - rp.X, 0, point.Z - rp.Z)
+				local cand = point + dir.Unit * 2.5
+				passGoal = canStepGoal(cand, opts2, avoidMap) and cand or point
+			end
+			local moveGoal = passGoal or point
+			if (not lastGoal or (moveGoal - lastGoal).Magnitude > 0.5) or os.clock() >= nextMove then
+				getHumanoid():MoveTo(moveGoal)
+				smoothMovement.goal = moveGoal
+				lastGoal = moveGoal
+				nextMove = os.clock() + 0.18
+			end
+			if not RunService.Heartbeat:Wait() then break end
+		end
+		return "timeout"
+	end
+	local function runPurpleMarkPass(target, opts2, isTracked)
+		opts2 = opts2 or {}
+		local avoid = opts2.avoid and table.clone(opts2.avoid) or {}
+		avoid[target] = nil
+		if target.Position then avoid[target.Position] = nil end
+		if isTracked then
+			for _, pm in pairs(tracked.precise2) do
+				if not pm.Mark and not pm.Touched and not touchedMarks[pm] and pm.Position then
+					avoid[pm.Position] = avoid[pm.Position] or 7
+				end
+			end
+		else
+			for k in pairs(tracked.precise) do
+				if k ~= target and k.BrickColor and k.BrickColor.Name == "Red flip/flop" then
+					avoid[k] = avoid[k] or 7
+				end
+			end
+		end
+		local function isDone()
+			if isTracked then return tracked.precise2[target.ID] ~= target or target.Touched == true end
+			return gatheringPriorities:IsCrosshairIgnoredOrDone(target)
+		end
+		local position2 = target.Position
+		local path = (not isPathClear(position2, avoid)) and { { Position = position2 } }
+			or findPath(getRootPart().Position, position2, false, buildAvoidGrid(avoid, opts2.area))
+		local deadline = os.clock() + 4
+		for i, wp in ipairs(path) do
+			if i < #path then
+				while distanceTo(wp.Position) > 5 and os.clock() < deadline do
+					smoothMovement:MoveTo(wp.Position)
+					if not RunService.Heartbeat:Wait() then break end
+				end
+			else
+				local outcome = sprintThroughPrecisionPoint(wp.Position, opts2, avoid, isDone, true, deadline)
+				if outcome == "done" or outcome == "passed" then
+					if isTracked then target.Touched = true end
+					touchedMarks[target] = os.clock() + 5.5
+					smoothMovement.goal = nil
+					return true
+				end
+			end
+		end
+		return true
+	end
+
+	-- Clear path test: zero buildAvoidGrid calls, zero dwell pause!
+	buff("x10", 0.9); tracked.precisemark = {{},{},{}}
+	root.Position = vector(0, 3, 0); curGoal = nil; touchedMarks = {}
+	local clearPurple = { Position = vector(15, 3, 0), BrickColor = { Name = "Alder" } }
+	local farRed = { Position = vector(0, 3, 30), BrickColor = { Name = "Red flip/flop" } }
+	tracked.precise = { [clearPurple] = true, [farRed] = true }
+	local t0 = os.clock()
+	runPurpleMarkPass(clearPurple, {}, false)
+	local clearElapsed = os.clock() - t0
+	assert(buildCalls == 0, "dodgePrecise unnecessarily ran buildAvoidGrid on clear straight path")
+	assert(clearElapsed < 0.45 and dwellTicks == 0, string.format("dodgePrecise lingered/dwelled (%.2fs, dwell=%d)", clearElapsed, dwellTicks))
+	assert(touchedMarks[clearPurple] and touchedMarks[clearPurple] > os.clock() + 4, "dodgePrecise did not record completion cooldown")
+
+	-- Blocked straight path test: uses 7-stud red crosshair avoid (not 10) and completes tracked purple mark with no dwell pause!
+	root.Position = vector(0, 3, 0); curGoal = nil; touchedMarks = {}; dwellTicks = 0
+	local blockerRed = { ID = 901, Position = vector(8, 3, 0), Mark = false, Touched = false }
+	local blockedPurple = { ID = 902, Position = vector(16, 3, 0), Mark = true, Touched = false }
+	tracked.precise = {}; tracked.precise2 = { [901] = blockerRed, [902] = blockedPurple }
+	local t1 = os.clock()
+	runPurpleMarkPass(blockedPurple, {}, true)
+	local blockedElapsed = os.clock() - t1
+	assert(buildCalls == 1 and lastAvoidSeen[blockerRed.Position] == 7, "dodgeMarks did not use 7-stud avoidance when path blocked")
+	assert(blockedPurple.Touched == true and wpMoves >= 1 and blockedElapsed < 0.65, "dodgeMarks failed blocked pass or paused")
+	methods.MoveTo = origMethodMoveTo
+end
 print("PASS: build/refresh Precision, 10x mark selection, physical/tracked targets, priority, range, hazards, task/shower/combo exclusion")
 
