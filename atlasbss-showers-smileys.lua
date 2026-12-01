@@ -61656,21 +61656,33 @@ do
 		frame = localPlayer.PlayerGui.ScreenGui.RoboBearPrompt,
 		challenge = localPlayer.PlayerGui.ScreenGui.ChallengeInfo.RBChallengeInfo,
 		HandleCogmowers = function(v131, allowNormalCogs)
-			local goldcogs = nil
-			local cogField = nil
-			local cogType = nil
+			local handledAny = false
 
-			if cfg.rbc.goldcogmowers then
-				goldcogs, cogField = v131.Mob("goldcogs", true)
-				cogType = "goldcogs"
-			end
+			while not state.stop and v131.challenge.Visible and v131.challenge.Position.X.Scale < 0.9 do
+				local goldcogs = nil
+				local cogField = nil
+				local cogType = nil
 
-			if not goldcogs and allowNormalCogs then
-				goldcogs, cogField = v131.Mob("cogs", true)
-				cogType = "cogs"
-			end
+				if cfg.rbc.goldcogmowers then
+					goldcogs, cogField = v131.Mob("goldcogs", true)
+					if goldcogs then
+						cogType = "goldcogs"
+					end
+				end
 
-			if goldcogs then
+				if not goldcogs and allowNormalCogs and not string.find(allowNormalCogs.Text, "Complete") then
+					goldcogs, cogField = v131.Mob("cogs", true)
+					if goldcogs then
+						cogType = "cogs"
+					end
+				end
+
+				if not goldcogs or not cogField then
+					return handledAny or nil
+				end
+
+				handledAny = true
+
 				if cfg.rbc.mask then
 					if not localPlayer.Character:FindFirstChild(cfg.rbc.redmask) then
 						equipAccessory(cfg.rbc.redmask)
@@ -61684,133 +61696,184 @@ do
 					logger.log("RBC: Killing gold cogmowers in", cogField.Name)
 				end
 
-				local now = os.clock()
 				setField(cogField.Name)
 				reportStatus(3)
+				goToField()
+				local lastSeen = os.clock()
+				local grace = (cogType == "goldcogs" and 6 or 3.5)
 
-				while true do
-					if os.clock() - now < (cogType == "goldcogs" and 6 or 1) then
-						if RunService.Heartbeat:Wait() then
-							if goldcogs then
-								now = os.clock()
+				while not state.stop and v131.challenge.Visible and v131.challenge.Position.X.Scale < 0.9 do
+					if not RunService.Heartbeat:Wait() then
+						return handledAny or nil
+					end
+
+					if cogType ~= "goldcogs" and cfg.rbc.goldcogmowers and v131.Mob("goldcogs", true) then
+						break
+					end
+					if cogType == "cogs" and allowNormalCogs and string.find(allowNormalCogs.Text, "Complete") then
+						break
+					end
+
+					goldcogs = v131.Mob(cogType)
+					if goldcogs then
+						lastSeen = os.clock()
+					end
+
+					if cogField.Name ~= "Mountain Top Field" or not tracked.mondo then
+						local farmOptions = {}
+						local trackedMobPos = nil
+						goToField()
+
+						if cfg.combat.avoidmobs then
+							getAggroMobs()
+						end
+
+						if not (not cfg.autofarm.autosprinkler or farmState.field == cogField.Name) then
+							farmState:Handle()
+						end
+
+						if cfg.rbc.materialsenabled then
+							local v136 = useItems
+
+							local materialOptions = {
+								RBC = true,
+								Round = "Round " .. (tonumber(string.match(v131.challenge.MainFrame.RoundLabel.Text, "%d+")) or 99),
+							}
+
+							local mobs = {}
+							mobs[cogType == "goldcogs" and "Golden Cogmowers" or "Field Cogmowers"] = true
+							materialOptions.Mobs = mobs
+							v136(materialOptions)
+						end
+
+						if cfg.face.shiftlock then
+							input:handleShiftLock(true)
+						end
+
+						if not cfg.rbc.trackmobs then
+							for k in pairs(tracked.cogs) do
+								local Body = k:FindFirstChild("Body")
+
+								if Body then
+									farmOptions[Body.Position] = 20
+								end
 							end
 
-							goldcogs = v131.Mob(cogType)
+							for k in pairs(tracked.goldcogs) do
+								local Body = k:FindFirstChild("Body")
 
-							if cogField.Name ~= "Mountain Top Field" or not tracked.mondo then
-								local farmOptions = {}
-								goToField()
-
-								if cfg.combat.avoidmobs then
-									getAggroMobs()
+								if Body then
+									farmOptions[Body.Position] = 20
 								end
+							end
 
-								if not (not cfg.autofarm.autosprinkler or farmState.field == cogField.Name) then
-									farmState:Handle()
+							for k in pairs(tracked.cogturrets) do
+								local Body = k:FindFirstChild("Body")
+
+								if Body then
+									farmOptions[Body.Position] = 20
 								end
+							end
+						else
+							for k, entitySet in pairs(getupvalue(require(ReplicatedStorage.LocalFlyingEntity).Destroy, 3)) do
+								if not (k == "Bee" or k == "Mechsquito") then
+									for k2 in pairs(entitySet) do
+										if k2.Alive then
+											local field = v131.FieldForPosition(k2.Pos)
 
-								if cfg.rbc.materialsenabled then
-									local v136 = useItems
+											if not (not field or field.Name ~= cogField.Name) then
+												farmOptions[k2.Pos] = 15
 
-									local materialOptions = {
-										RBC = true,
-										Round = "Round " .. (tonumber(string.match(v131.challenge.MainFrame.RoundLabel.Text, "%d+")) or 99),
-									}
+												if (cogType == "goldcogs" and k == "Gold Cogmower") or (cogType == "cogs" and k == "Cogmower") then
+													trackedMobPos = trackedMobPos or k2.Pos
+												end
 
-									local mobs = {}
-									mobs[cogType == "goldcogs" and "Golden Cogmowers" or "Field Cogmowers"] = true
-									materialOptions.Mobs = mobs
-									v136(materialOptions)
-								end
-
-								if cfg.face.shiftlock then
-									input:handleShiftLock(true)
-								end
-
-								if not cfg.rbc.trackmobs then
-									for k in pairs(tracked.cogs) do
-										local Body = k:FindFirstChild("Body")
-
-										if Body then
-											farmOptions[Body.Position] = 20
-										end
-									end
-
-									for k in pairs(tracked.goldcogs) do
-										local Body = k:FindFirstChild("Body")
-
-										if Body then
-											farmOptions[Body.Position] = 20
-										end
-									end
-
-									for k in pairs(tracked.cogturrets) do
-										local Body = k:FindFirstChild("Body")
-
-										if Body then
-											farmOptions[Body.Position] = 20
-										end
-									end
-								else
-									for k, entitySet in pairs(getupvalue(require(ReplicatedStorage.LocalFlyingEntity).Destroy, 3)) do
-										if not (k == "Bee" or k == "Mechsquito") then
-											for k2 in pairs(entitySet) do
-												if k2.Alive then
-													local field = getFieldAt(k2.Pos)
-
-													if not (not field or field.Name ~= cogField.Name) then
-														farmOptions[k2.Pos] = 15
-
-														if not mob then
-															mob = k2.Pos
-														end
-
-														if not (not k2.Moving or not k2.PosNext) then
-															rbc.Avoid(farmOptions, k2.Pos, k2.PosNext, 10)
-														end
-													end
+												if not (not k2.Moving or not k2.PosNext) then
+													v131.Avoid(farmOptions, k2.Pos, k2.PosNext, 10)
 												end
 											end
 										end
 									end
 								end
-
-								for k in pairs(tracked.cogsaws) do
-									rbc.Avoid(farmOptions, k.Start, k.End, 10)
-								end
-
-								farmStep({
-									rbc = true,
-									avoid = farmOptions,
-									origin = goldcogs and goldcogs.Position or nil,
-									range = goldcogs and 44 or nil,
-									skipoverlap = true,
-								})
-							else
-								killMondo(true, true)
 							end
+						end
 
-							continue
+						if trackedMobPos then
+							lastSeen = os.clock()
+						end
+
+						if not goldcogs and not trackedMobPos then
+							if cogType == "goldcogs" and v131.Mob("goldcogs", true) then
+								break
+							end
+							if cogType == "cogs" and v131.Mob("cogs", true) then
+								break
+							end
+							if os.clock() - lastSeen >= grace then
+								break
+							end
+						end
+
+						for k in pairs(tracked.cogsaws) do
+							v131.Avoid(farmOptions, k.Start, k.End, 10)
+						end
+
+						local mobOrigin = (goldcogs and goldcogs.Position) or trackedMobPos
+						farmStep({
+							rbc = true,
+							avoid = farmOptions,
+							origin = mobOrigin,
+							range = mobOrigin and 44 or nil,
+							skipoverlap = true,
+						})
+					else
+						if not goldcogs and os.clock() - lastSeen >= grace then
+							break
+						end
+						killMondo(true, true)
+					end
+				end
+			end
+
+			return handledAny or nil
+		end,
+		FieldForPosition = function(pos)
+			local exact = getFieldAt(pos)
+			if exact then
+				return exact
+			end
+			local zones = workspace:FindFirstChild("FlowerZones")
+			if not zones then
+				return nil
+			end
+			local bestZone, bestSq = nil, 14 * 14
+			for _, zone in ipairs(zones:GetChildren()) do
+				if zone:IsA("BasePart") then
+					local offset = zone.CFrame:PointToObjectSpace(pos)
+					if math.abs(offset.Y) <= 25 then
+						local ox = math.max(0, math.abs(offset.X) - zone.Size.X / 2)
+						local oz = math.max(0, math.abs(offset.Z) - zone.Size.Z / 2)
+						local edgeSq = ox * ox + oz * oz
+						if edgeSq <= bestSq then
+							bestZone, bestSq = zone, edgeSq
 						end
 					end
-
-					break
 				end
-
-				if (not allowNormalCogs or string.find(allowNormalCogs.Text, "Complete")) and (not cfg.rbc.goldcogmowers or not v131.Mob("goldcogs", true)) then
-					return true
-				end
-				v131:HandleCogmowers(allowNormalCogs)
 			end
+			return bestZone
 		end,
 		Mob = function(mobType, v132)
 			local v133 = nil
 
 			for k in pairs(tracked[mobType]) do
+				if typeof(k) == "Instance" and not k.Parent then
+					tracked[mobType][k] = nil
+					continue
+				end
 				local Body = k:FindFirstChild("Body")
 
 				if Body then
-					local field = getFieldAt(Body.Position)
+					local field = rbc.FieldForPosition(Body.Position)
 
 					if not (not field or (not v132 or not availableFields[field.Name]) and field ~= currentField) then
 						local distance = distanceTo(Body.Position)
@@ -62436,6 +62499,10 @@ do
 					end
 
 					local now = os.clock()
+					rbc.activeTaskRound = nil
+					rbc.activeTaskKey = nil
+					rbc.activeColorField = nil
+					rbc.activeColorWasBoosted = nil
 					gameApi:Event("RoboBearRoundEnd", true)
 
 					while not (not rbc.challenge.Visible or not (rbc.challenge.Position.X.Scale < 0.9) or not (os.clock() - now < 2)) do
@@ -62480,11 +62547,16 @@ do
 
 						if not (not string.find(text, "Collect") and not string.find(text, "Make") or not string.find(text, "Pollen") and not string.find(text, "Honey")) then
 							local text2 = findMatch(questData.pollentypes, text)
+							local matchedColor = text2 and findMatch({ "Blue", "Red", "White" }, text2) or nil
+							local matchedField = findMatch(availableFields, text, true)
 
 							table.insert(pollenTasks, {
 								Text = textLabel,
-								Pollen = text2 and findMatch({ "Blue", "Red", "White" }, text2) or nil,
-								Field = findMatch(availableFields, text, true),
+								Pollen = matchedColor,
+								Field = matchedField,
+								Name = child.Name or "",
+								LayoutOrder = child.LayoutOrder or 0,
+								Key = (matchedField or "") .. "|" .. (matchedColor or "") .. "|" .. (child.Name or ""),
 							})
 						elseif not (not string.find(text, "Collect") or not string.find(text, "Goo")) then
 							local text2 = findMatch(questData.pollentypes, text)
@@ -62512,7 +62584,25 @@ do
 			end
 
 			table.sort(pollenTasks, function(taskA, taskB)
-				return rbc.Priority(taskA, cfg.rbc.preset) < rbc.Priority(taskB, cfg.rbc.preset)
+				local prioA = rbc.Priority(taskA, cfg.rbc.preset)
+				local prioB = rbc.Priority(taskB, cfg.rbc.preset)
+				if prioA ~= prioB then
+					return prioA < prioB
+				end
+				local hasFieldA = taskA.Field ~= nil
+				local hasFieldB = taskB.Field ~= nil
+				if hasFieldA ~= hasFieldB then
+					return hasFieldA
+				end
+				if taskA.LayoutOrder ~= taskB.LayoutOrder then
+					return taskA.LayoutOrder < taskB.LayoutOrder
+				end
+				local fieldA = taskA.Field or ""
+				local fieldB = taskB.Field or ""
+				if fieldA ~= fieldB then
+					return fieldA < fieldB
+				end
+				return taskA.Name < taskB.Name
 			end)
 
 			local exitTo2 = nil
@@ -62533,21 +62623,13 @@ do
 						for _, convertTask in ipairs(convertTasks) do
 							if not string.find(convertTask.Text,"Complete") and lateHiveConversion(currentRound,{convertTask.Text}) then
 								logger.log("Quitting RBC: active late-round hive conversion quest")
+								rbc.activeTaskRound = nil
+								rbc.activeTaskKey = nil
+								rbc.activeColorField = nil
+								rbc.activeColorWasBoosted = nil
 								gameApi:Event("RoboBearRoundEnd",true)
 								task.wait(.75)
 								error("return",0)
-							end
-							if not string.find(convertTask.Text, "Complete") then
-								if bagPercent() > 50 then
-									convertHoney()
-									break
-								else
-									local value = localPlayer.CoreStats.Pollen.Value
-									if tonumber(string.match(string.gsub(convertTask.Text, ",", ""), "%d+")) < value then
-										convertHoney()
-										break
-									end
-								end
 							end
 						end
 
@@ -62560,7 +62642,27 @@ do
 							end
 						end
 
-						if not cogmowerTask and (not cfg.rbc.goldcogmowers or not (currentRound < 20)) or not rbc:HandleCogmowers(cogmowerTask) then
+						if cfg.rbc.goldcogmowers and rbc.Mob("goldcogs", true) and rbc:HandleCogmowers(cogmowerTask) then
+							continue
+						end
+
+						for _, convertTask in ipairs(convertTasks) do
+							if not string.find(convertTask.Text, "Complete") then
+								if bagPercent() > 50 then
+									convertHoney()
+									break
+								else
+									local value = localPlayer.CoreStats.Pollen.Value
+									local targetPollen = tonumber(string.match(string.gsub(convertTask.Text, ",", ""), "%d+"))
+									if targetPollen and targetPollen < value then
+										convertHoney()
+										break
+									end
+								end
+							end
+						end
+
+						if not (cogmowerTask or cfg.rbc.goldcogmowers) or not rbc:HandleCogmowers(cogmowerTask) then
 							if not cfg.convert.convertHoney and not cfg.convert.convertHiveBalloon or not shouldConvert(true) then
 								if not (not cfg.toys.stickerstacker or not (not not (state.bees >= 15) and not buffs["Sticker Stacker"])) then
 									local ok4 = not toyUse.time["Sticker Stacker"]
@@ -62575,94 +62677,127 @@ do
 									end
 								end
 
-								local requiredQuestField
-								for _, pollenTask in ipairs(pollenTasks) do
-									if not string.find(pollenTask.Text.Text, "Complete") then
-										if not (not pollenTask.Field and not pollenTask.Pollen) then
-											v140 = { Field = pollenTask.Field, Pollen = pollenTask.Pollen }
-											requiredQuestField=pollenTask.Field
-										end
-
-										hasPollenQuest = true
-										break
-									end
+								if rbc.activeTaskRound ~= currentRound then
+									rbc.activeTaskRound = currentRound
+									rbc.activeTaskKey = nil
+									rbc.activeColorField = nil
+									rbc.activeColorWasBoosted = nil
 								end
 
-								if not v140 and cfg.rbc.preset == "Red" or not (not v140 or v140.Pollen ~= "Red") then
-									local homepageMatched = nil
+								local chosenPollenTask = nil
+								if rbc.activeTaskKey then
+									for _, pollenTask in ipairs(pollenTasks) do
+										if pollenTask.Key == rbc.activeTaskKey and not string.find(pollenTask.Text.Text, "Complete") then
+											chosenPollenTask = pollenTask
+											break
+										end
+									end
+								end
+								if not chosenPollenTask then
+									for _, pollenTask in ipairs(pollenTasks) do
+										if not string.find(pollenTask.Text.Text, "Complete") then
+											chosenPollenTask = pollenTask
+											break
+										end
+									end
+									rbc.activeTaskKey = chosenPollenTask and chosenPollenTask.Key or nil
+									rbc.activeColorField = nil
+									rbc.activeColorWasBoosted = nil
+								end
 
-									if cfg.rbc.homepage then
-										for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
-											if child.Name == "UGEntry" then
-												local text = child.TitleLbl.Text
+								local requiredQuestField = nil
+								if chosenPollenTask then
+									if not (not chosenPollenTask.Field and not chosenPollenTask.Pollen) then
+										v140 = { Field = chosenPollenTask.Field, Pollen = chosenPollenTask.Pollen }
+										requiredQuestField = chosenPollenTask.Field
+									end
 
-												if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
-													homepageMatched = true
-													v140 = { Field = "Mushroom Field", Pollen = "Red" }
+									hasPollenQuest = true
+								end
+
+								if not requiredQuestField then
+									if not v140 and cfg.rbc.preset == "Red" or not (not v140 or v140.Pollen ~= "Red") then
+										local homepageMatched = nil
+
+										if cfg.rbc.homepage then
+											for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
+												if child.Name == "UGEntry" then
+													local text = child.TitleLbl.Text
+
+													if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
+														homepageMatched = true
+														v140 = { Field = "Mushroom Field", Pollen = "Red" }
+													end
+
+													break
 												end
-
-												break
 											end
 										end
-									end
 
-									if not homepageMatched then
-										v140 = { Field = cfg.rbc.bestredfield, Pollen = "Red" }
-									end
-								elseif not v140 and cfg.rbc.preset == "Blue" or not (not v140 or v140.Pollen ~= "Blue") then
-									local homepageMatched = nil
+										if not homepageMatched then
+											v140 = { Field = cfg.rbc.bestredfield, Pollen = "Red" }
+										end
+									elseif not v140 and cfg.rbc.preset == "Blue" or not (not v140 or v140.Pollen ~= "Blue") then
+										local homepageMatched = nil
 
-									if cfg.rbc.homepage then
-										for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
-											if child.Name == "UGEntry" then
-												local text = child.TitleLbl.Text
+										if cfg.rbc.homepage then
+											for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
+												if child.Name == "UGEntry" then
+													local text = child.TitleLbl.Text
 
-												if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
-													homepageMatched = true
-													v140 = { Field = "Blue Flower Field", Pollen = "Blue" }
+													if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
+														homepageMatched = true
+														v140 = { Field = "Blue Flower Field", Pollen = "Blue" }
+													end
+
+													break
 												end
-
-												break
 											end
 										end
-									end
 
-									if not homepageMatched then
-										if not (cfg.rbc.bestbluefield ~= "Stump Field" or mobCooldown(monsterSpawners.StumpSnail)) then
-											cfg.rbc.bestbluefield = "Pine Tree Forest"
+										if not homepageMatched then
+											if not (cfg.rbc.bestbluefield ~= "Stump Field" or mobCooldown(monsterSpawners.StumpSnail)) then
+												cfg.rbc.bestbluefield = "Pine Tree Forest"
+											end
+
+											v140 = { Field = cfg.rbc.bestbluefield, Pollen = "Blue" }
 										end
+									elseif not v140 and cfg.rbc.preset == "White" or not (not v140 or v140.Pollen ~= "White") then
+										local homepageMatched = nil
 
-										v140 = { Field = cfg.rbc.bestbluefield, Pollen = "Blue" }
-									end
-								elseif not v140 and cfg.rbc.preset == "White" or not (not v140 or v140.Pollen ~= "White") then
-									local homepageMatched = nil
+										if cfg.rbc.homepage then
+											for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
+												if child.Name == "UGEntry" then
+													local text = child.TitleLbl.Text
 
-									if cfg.rbc.homepage then
-										for _, child in ipairs(rbc.frame.MainFrame.UpgradeLog:GetChildren()) do
-											if child.Name == "UGEntry" then
-												local text = child.TitleLbl.Text
+													if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
+														homepageMatched = true
+														v140 = { Field = "Dandelion Field", Pollen = "White" }
+													end
 
-												if not (not string.find(text, "Homepage") or not (cfg.rbc.homepagemin <= tonumber(string.match(text, "%d+")))) then
-													homepageMatched = true
-													v140 = { Field = "Dandelion Field", Pollen = "White" }
+													break
 												end
-
-												break
 											end
 										end
-									end
 
-									if not homepageMatched then
-										if not (cfg.rbc.bestwhitefield ~= "Coconut Field" or mobCooldown(monsterSpawners.CoconutCrab)) then
-											cfg.rbc.bestwhitefield = "Spider Field"
+										if not homepageMatched then
+											if not (cfg.rbc.bestwhitefield ~= "Coconut Field" or mobCooldown(monsterSpawners.CoconutCrab)) then
+												cfg.rbc.bestwhitefield = "Spider Field"
+											end
+
+											v140 = { Field = cfg.rbc.bestwhitefield, Pollen = "White" }
 										end
-
-										v140 = { Field = cfg.rbc.bestwhitefield, Pollen = "White" }
 									end
 								end
 
 								if v140 and not requiredQuestField then
-									v140.Field=rbcBoostedField(v140.Pollen,v140.Field)
+									if not rbc.activeColorField
+										or (rbc.activeColorWasBoosted and not (buffs.Fields and buffs.Fields[rbc.activeColorField])) then
+										local boosted = rbcBoostedField(v140.Pollen, v140.Field)
+										rbc.activeColorField = boosted
+										rbc.activeColorWasBoosted = cfg.rbc.boostedfields == true and (buffs.Fields and buffs.Fields[boosted]) ~= nil
+									end
+									v140.Field = rbc.activeColorField
 								end
 
 								if not (not cfg.rbc.mask and not cfg.rbc.tool) then
@@ -62913,6 +63048,11 @@ do
 					break
 				end
 			end
+
+			rbc.activeTaskRound = nil
+			rbc.activeTaskKey = nil
+			rbc.activeColorField = nil
+			rbc.activeColorWasBoosted = nil
 
 			if exitTo2 ~= 1 then
 				rbcAmuletCheck()
