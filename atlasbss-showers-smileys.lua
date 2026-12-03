@@ -61958,6 +61958,54 @@ do
 		return false
 	end
 
+
+	-- Keep a selectable fallback: a round cannot be ended on the quest screen.
+	local function rbcConversionChoices(round, quests, canReroll)
+		local eligible, conversions = {}, {}
+		for _, quest in ipairs(quests) do
+			if lateHiveConversion(14, quest.tasks) then
+				conversions[#conversions + 1] = quest
+			end
+			if not lateHiveConversion(round, quest.tasks) then
+				eligible[#eligible + 1] = quest
+			end
+		end
+		if #quests == 0 then return eligible, "wait" end
+		if #conversions == #quests and (round >= 14 or not canReroll) then
+			if canReroll then return eligible, "reroll" end
+			local fallback = conversions[1]
+			for _, quest in ipairs(conversions) do
+				for _, text in ipairs(quest.tasks) do
+					if string.find(string.lower(text), "hive", 1, true) then
+						return {quest}, "select-and-end"
+					end
+				end
+			end
+			return {fallback}, "select-and-end"
+		end
+		return eligible, "select"
+	end
+
+	local function endPendingConversionRound(currentRound)
+		if rbc.quitConversionRound == nil then return false end
+		if rbc.quitConversionRound ~= currentRound then
+			rbc.quitConversionRound = nil
+			return false
+		end
+		logger.log("Ending RBC after selecting an unavoidable hive conversion quest")
+		rbc.activeTaskRound = nil
+		rbc.activeTaskKey = nil
+		rbc.activeColorField = nil
+		rbc.activeColorWasBoosted = nil
+		gameApi:Event("RoboBearRoundEnd", true)
+		local started = os.clock()
+		while rbc.challenge.Visible and rbc.challenge.Position.X.Scale < 0.9 and os.clock() - started < 2 do
+			RunService.Heartbeat:Wait()
+		end
+		-- Keep the pending flag until the end screen acknowledges the request.
+		return true
+	end
+
 	local rbcAmuletCheck
 
 	rbcAmuletCheck = stackSafeSteps(function()
@@ -62011,6 +62059,11 @@ do
 			local v132 = 25
 
 			while rbc.frame.Visible do
+				visible = box.EndScreen.Visible
+				if visible then
+					rbc.quitConversionRound = nil
+					rbc.lateConvertReroll = nil
+				end
 				if not RunService.Heartbeat:Wait() then
 					break
 				end
@@ -62043,25 +62096,21 @@ do
 						end
 					end
 
-					local selectionRound=tonumber(string.match(rbc.challenge.MainFrame.RoundLabel.Text,"%d+")) or 0
-					if selectionRound>=14 then
-						for i=#questButtons,1,-1 do
-							if lateHiveConversion(selectionRound,questButtons[i].tasks) then table.remove(questButtons,i) end
-						end
-						if #questButtons==0 then
-							if rbc.lateConvertReroll~=selectionRound and box.RerollButton.Visible and box.RerollButton.BackgroundTransparency==0 then
-								rbc.lateConvertReroll=selectionRound
-								logger.log("Rerolling late-round hive conversion quests")
-								gameApi:Event("RoboBearReroll")
-								task.wait(.75)
-							else
-								logger.log("Quitting RBC: round 14+ hive conversion quest")
-								gameApi:Event("RoboBearRoundEnd",true)
-								task.wait(.75)
-							end
-							error("return",0)
-						end
-					else rbc.lateConvertReroll=nil end
+					local selectionRound = tonumber(string.match(rbc.challenge.MainFrame.RoundLabel.Text, "%d+")) or 0
+					if selectionRound < 14 then rbc.lateConvertReroll = nil end
+					local canReroll = box.RerollButton.Visible and box.RerollButton.BackgroundTransparency == 0
+						and rbc.lateConvertReroll ~= selectionRound
+					local conversionAction
+					questButtons, conversionAction = rbcConversionChoices(selectionRound, questButtons, canReroll)
+					if conversionAction == "wait" then continue end
+					if conversionAction == "reroll" then
+						rbc.lateConvertReroll = selectionRound
+						logger.log("Rerolling late-round hive conversion quests")
+						gameApi:Event("RoboBearReroll")
+						task.wait(.75)
+						error("return", 0)
+					end
+					local endConversionRound = conversionAction == "select-and-end"
 					table.sort(questButtons, function(buttonA, buttonB)
 						if cfg.rbc.highestcog then
 							local highestcogmax = cfg.rbc.highestcogmax
@@ -62146,7 +62195,7 @@ do
 						end
 					end
 
-					if not (not v134 or not box.RerollButton.Visible or box.RerollButton.BackgroundTransparency ~= 0) then
+					if not endConversionRound and not (not v134 or not box.RerollButton.Visible or box.RerollButton.BackgroundTransparency ~= 0) then
 						if rbc.reroll then
 							local reroll = rbc.reroll
 							local elapsed = os.clock() - reroll
@@ -62182,6 +62231,10 @@ do
 
 					local now = os.clock()
 					rbc.questselect = now
+					if endConversionRound then
+						rbc.quitConversionRound = selectionRound
+						logger.log("Selecting a hive conversion quest to end RBC and resume")
+					end
 					gameApi:Event("RoboBearQuestSelect", questButtons[1].index)
 
 					while not (not questSelectScreen.Visible or not (os.clock() - now < 2)) do
@@ -62426,6 +62479,8 @@ do
 				return stackRetry, table.pack()
 			end
 		elseif not (not rbc.challenge.Visible or not (rbc.challenge.Position.X.Scale < 0.9)) then
+			local pendingRound = tonumber(string.match(rbc.challenge.MainFrame.RoundLabel.Text, "%d+")) or 0
+			if endPendingConversionRound(pendingRound) then error("return", 0) end
 			if not rbc.disableusedrives and not (not cfg.rbc.usedrives.Blue and not cfg.rbc.usedrives.Red and not cfg.rbc.usedrives.White and not cfg.rbc.usedrives.Glitched) then
 				local exitTo = nil
 
