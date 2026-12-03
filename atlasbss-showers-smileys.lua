@@ -1055,33 +1055,46 @@ end
 local threads = { list = {}, closed = false }
 local connections = { list = {}, closed = false }
 
+-- Restart long-running jobs only after their previous step has unwound.
+local stackRetry = {}
+local function stackSafeSteps(step)
+	return function(...)
+		local args = table.pack(...)
+		while true do
+			local result = table.pack(step(table.unpack(args, 1, args.n)))
+			if result[1] ~= stackRetry then
+				return table.unpack(result, 1, result.n)
+			end
+			args = result[2] or table.pack()
+			task.wait()
+		end
+	end
+end
+
 gameApi.SetupSecureCall = function()
-	if not secureCall then
-		secureCall = newcclosure(function(n, ...)
-			local Z, p
-			local q
-			threadCount += 1
-
-			threads:Add(threadCount, function(...)
+	if secureCall then return end
+	-- This function yields: wrapping it in newcclosure retains an executor C
+	-- frame. Defer the worker so callbacks start on a fresh scheduler stack.
+	secureCall = function(callback, ...)
+		if threads.closed then error("Atlas call cancelled: runtime closed", 2) end
+		local finished, result
+		threadCount += 1
+		local worker = threads:Add(threadCount, function(...)
+			result = table.pack(pcall(function(...)
 				setthreadidentity(5)
-
-				Z, p = pcall(function(...)
-					return table.pack(n(...))
-				end, ...)
-
-				q = true
-			end, nil, ...)
-
-			while not q do
-				task.wait()
+				return callback(...)
+			end, ...))
+			finished = true
+		end, 0, ...)
+		if not worker then error("Atlas call cancelled: worker unavailable", 2) end
+		while not finished do
+			if threads.closed or coroutine.status(worker) == "dead" then
+				error("Atlas call cancelled: worker stopped", 2)
 			end
-
-			if not Z then
-				error(p)
-			end
-
-			return table.unpack(p, 1, p.n)
-		end)
+			task.wait()
+		end
+		if not result[1] then error(result[2], 0) end
+		return table.unpack(result, 2, result.n)
 	end
 end
 
@@ -1177,9 +1190,26 @@ end
 local function copyConfig(value)
 	if type(value) ~= "table" then return value end
 	local result = {}
-	for key, item in pairs(value) do result[key] = copyConfig(item) end
+	local copies = {[value] = result}
+	local pending = {value}
+	while #pending > 0 do
+		local source = table.remove(pending)
+		local target = copies[source]
+		for key, item in pairs(source) do
+			if type(item) == "table" then
+				if not copies[item] then
+					copies[item] = {}
+					pending[#pending + 1] = item
+				end
+				target[key] = copies[item]
+			else
+				target[key] = item
+			end
+		end
+	end
 	return result
 end
+
 local configSchema = copyConfig(cfg)
 local mergeTable
 mergeTable = function(target, source, schema)
@@ -1336,21 +1366,7 @@ local function formatTime(seconds)
 	return string.format("%02i:%02i:%02i", math.floor(seconds / 60 / 60), math.floor(seconds / 60 % 60), math.floor(seconds % 60))
 end
 
-local deepCopy
-
-deepCopy = function(source)
-	local copy = {}
-
-	for k, value in pairs(source) do
-		if type(value) ~= "table" then
-			copy[k] = value
-		else
-			copy[k] = deepCopy(value)
-		end
-	end
-
-	return copy
-end
+local deepCopy = copyConfig
 
 local function isPlanterItemConflict(planterName, fieldName, itemName)
 	if (itemName ~= "Gumdrops" or not (planterName == "The Planter Of Plenty" or planterName == "Candy Planter" or fieldName == "Stump Field")) and (itemName ~= "Blueberry" or not (fieldName == "Blue Flower Field" or fieldName == "Bamboo Field" or fieldName == "Stump Field" or fieldName == "Pine Tree Forest")) and (itemName ~= "Strawberry" or not (fieldName == "Mushroom Field" or fieldName == "Strawberry Field" or fieldName == "Rose Field" or fieldName == "Pepper Patch")) and (itemName ~= "Pineapple" or fieldName ~= "Pineapple Patch") and (itemName ~= "SunflowerSeed" or not (planterName == "Tacky Planter" or fieldName == "Sunflower Field")) and (itemName ~= "Honeysuckle" or not (planterName == "Blue Clay Planter" or fieldName == "Sunflower Field" or fieldName == "Blue Flower Field" or fieldName == "Rose Field")) and (itemName ~= "Stinger" or (planterName ~= "Heat-Treated Planter" or fieldName ~= "Cactus Field") and not (fieldName == "Cactus Field" or fieldName == "Rose Field")) and (itemName ~= "Whirligig" or fieldName ~= "Pine Tree Forest") and (itemName ~= "Micro-Converter" or not (planterName == "The Planter Of Plenty" or not (planterName ~= "Blue Clay Planter" or fieldName ~= "Spider Field"))) and (itemName ~= "JellyBeans" or not (planterName == "The Planter Of Plenty" or planterName == "Petal Planter" or planterName == "Candy Planter")) and (itemName ~= "BlueExtract" or planterName ~= "Hydroponic Planter") and (itemName ~= "RedExtract" or not (planterName == "Heat-Treated Planter" or planterName == "Red Clay Planter")) and (itemName ~= "Glue" or planterName ~= "Candy Planter" or fieldName ~= "Stump Field") and (itemName ~= "Oil" or not (planterName == "Hydroponic Planter" or fieldName == "Sunflower Field")) and (itemName ~= "Enzymes" or not (planterName == "Heat-Treated Planter" or fieldName == "Pineapple Patch")) and (itemName ~= "Neonberry" or not (planterName == "The Planter Of Plenty" or planterName == "Pesticide Planter")) then
@@ -7566,56 +7582,42 @@ end
 local mobCooldown
 
 mobCooldown = function(spawner, asText)
-	if not getTimer(spawner.Name) then
+	local now = os.time()
+	local deadline = getTimer(spawner.Name)
+	if deadline and deadline < now then
+		setTimer(spawner.Name, nil)
+		deadline = nil
+		if not spawner.timer.Visible then return end
+	end
+	if not deadline then
 		local respawnDelay = 20
-
-		if spawner.MonsterType == "Spider" then
+		local monsterType = spawner.MonsterType
+		if monsterType == "Spider" or monsterType == "Mantis" or monsterType == "Scorpion" then
 			respawnDelay = 150
-		elseif spawner.MonsterType == "Mantis" then
-			respawnDelay = 150
-		elseif spawner.MonsterType == "Scorpion" then
-			respawnDelay = 150
-		elseif spawner.MonsterType == "Werewolf" or spawner.MonsterType == "Commando Chick" then
+		elseif monsterType == "Werewolf" or monsterType == "Commando Chick" then
 			respawnDelay = 240
-		elseif spawner.MonsterType == "King Beetle" or spawner.MonsterType == "Tunnel Bear" or spawner.MonsterType == "Stump Snail" then
+		elseif monsterType == "King Beetle" or monsterType == "Tunnel Bear" or monsterType == "Stump Snail" then
 			respawnDelay = 960
 		end
-
-		local v67 = gameApi:Cache({ "MonsterTimes", spawner.Name })
-		local v68 = secureCall(gameApi.ClientMonsterTools, spawner.Name)
-		if not (not v67 or not v68 or not (workspace:GetServerTimeNow() - v67 <= v68 + respawnDelay)) then
-			setTimer(spawner.Name, os.time() + (v68 + respawnDelay - (workspace:GetServerTimeNow() - v67)))
-			return mobCooldown(spawner, asText)
+		local lastSpawn = gameApi:Cache({"MonsterTimes", spawner.Name})
+		local cooldown = secureCall(gameApi.ClientMonsterTools, spawner.Name)
+		if lastSpawn and cooldown then
+			local remaining = cooldown + respawnDelay - (workspace:GetServerTimeNow() - lastSpawn)
+			if remaining >= 0 then
+				deadline = now + remaining
+				setTimer(spawner.Name, deadline)
+			end
 		end
-	else
-		local now = os.time()
-
-		if not (getTimer(spawner.Name) < now) then
-			if not asText then
-				return true
-			end
-			local secondsLeft = getTimer(spawner.Name) - os.time()
-
-			if secondsLeft < 0 then
-				secondsLeft = 0
-			end
-
-			if secondsLeft / 60 >= 60 then
-				return string.format("%02i:%02i:%02i", math.floor(secondsLeft / 60 / 60), math.floor(secondsLeft / 60 % 60), math.floor(secondsLeft % 60))
-			end
-
-			if secondsLeft > 60 then
-				return string.format("%02i:%02i", math.floor(secondsLeft / 60), math.floor(secondsLeft % 60))
-			end
-			return secondsLeft .. "s"
-		end
-
-		if spawner.timer.Visible then
-			setTimer(spawner.Name, nil)
-			return mobCooldown(spawner, asText)
-		end
-		setTimer(spawner.Name, nil)
 	end
+	if not deadline then return end
+	if not asText then return true end
+	local secondsLeft = math.max(0, deadline - os.time())
+	if secondsLeft >= 3600 then
+		return string.format("%02i:%02i:%02i", math.floor(secondsLeft / 3600), math.floor(secondsLeft / 60 % 60), math.floor(secondsLeft % 60))
+	elseif secondsLeft > 60 then
+		return string.format("%02i:%02i", math.floor(secondsLeft / 60), math.floor(secondsLeft % 60))
+	end
+	return secondsLeft .. "s"
 end
 
 local function planterTimeLeft(planter, withName, v67)
@@ -53222,7 +53224,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			return bestPlanter, bestField
 		end
 
-		planterRewards = function()
+		planterRewards = stackSafeSteps(function()
 			local busyPlanters = {}
 			local lastcycle = nil
 
@@ -53341,8 +53343,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					if emptyCount == 3 then
 						cycles.lastcycle = lastcycle
 						saveConfig()
-						planterRewards()
-						return
+						return stackRetry, table.pack()
 					end
 
 					if not nextCycle.harvestatpercentage and not nextCycle.harvestaftertime then
@@ -54186,7 +54187,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					end
 				end
 			end
-		end
+		end)
 
 		useItems = function(useOptions)
 			for _, materialName in ipairs({
@@ -54760,7 +54761,13 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 		end
 
-		useBlender = function(recipe, count, speedUp, logPrefix, checkOnly)
+		useBlender = function(recipe, count, speedUp, logPrefix, checkOnly, dependencies)
+			dependencies = dependencies or {depth = 0}
+			if dependencies[recipe] or dependencies.depth >= 32 then
+				error("Blender recipe dependency cycle or depth limit: " .. tostring(recipe), 0)
+			end
+			dependencies[recipe] = true
+			dependencies.depth += 1
 			local playerCache = gameApi:Cache()
 			local blenderState = playerCache.BlenderState
 
@@ -54814,7 +54821,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				end
 
 				if locations.blender[missingIngredient.Type] then
-					useBlender(missingIngredient.Type, missingIngredient.Amount, speedUp, logPrefix)
+					useBlender(missingIngredient.Type, missingIngredient.Amount, speedUp, logPrefix, nil, dependencies)
 				end
 
 				setTimer("Blender", os.time() + 15)
@@ -56128,7 +56135,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 		end
 
-		shouldConvert = function(v124, v125)
+		shouldConvert = stackSafeSteps(function(v124, v125)
 			local bagFill = bagPercent()
 
 			if not (not v124 or not cfg.convert.convertHoney or not (not buffs.FestiveBlessing and not not (cfg.convert.convertHoneyAt <= bagFill))) then
@@ -56204,12 +56211,10 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 						if ok18 then
 							v127 = instantConvert()
-							if v127 then
-								return shouldConvert(true)
-							end
-
 							if v127 == "continue" then
 								return
+							elseif v127 then
+								return stackRetry, table.pack(true)
 							end
 						end
 					end
@@ -56452,12 +56457,10 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 									if ok18 then
 										v127 = instantConvert()
-										if v127 then
-											return shouldConvert(true)
-										end
-
 										if v127 == "continue" then
 											return
+										elseif v127 then
+											return stackRetry, table.pack(true)
 										end
 									end
 								end
@@ -56656,7 +56659,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					end
 				end
 			end
-		end
+		end)
 
 		convertHoney = function()
 			local ok = not cfg.convert.convertHiveBalloon or not getHiveBalloon()
@@ -56984,7 +56987,7 @@ end
 
 local farmPuffshroom
 
-farmPuffshroom = function(v119)
+farmPuffshroom = stackSafeSteps(function(v119)
 	local puffshroom, puffRarity, puffLevel = findPuffshroom(v119)
 	if not puffshroom then
 		return
@@ -57071,8 +57074,7 @@ farmPuffshroom = function(v119)
 			end
 
 			if exitTo ~= 1 then
-				farmPuffshroom(v119)
-				return
+				return stackRetry, table.pack(v119)
 			end
 
 			if os.clock() - now >= 300 then
@@ -57086,7 +57088,7 @@ farmPuffshroom = function(v119)
 	end
 
 	error("return", 0)
-end
+end)
 
 local function destroyTotems()
 	for k in pairs(tracked.totems) do
@@ -57146,7 +57148,7 @@ local autofarmLoop
 do
 	local stickBugChallenge
 
-	stickBugChallenge = function()
+	stickBugChallenge = stackSafeSteps(function()
 		local sbChallengeInfo = localPlayer.PlayerGui.ScreenGui.ChallengeInfo.SBChallengeInfo
 
 		if not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9) then
@@ -57295,7 +57297,7 @@ do
 								end
 
 								if not (not sbChallengeInfo.Visible or not (sbChallengeInfo.Position.X.Scale < 0.9)) then
-									stickBugChallenge()
+									return stackRetry, table.pack()
 								end
 							end
 						end
@@ -57731,7 +57733,7 @@ do
 
 			threads:Cancel("stickbugfield")
 		end
-	end
+	end)
 
 	local function findSprout()
 		local v123 = {}
@@ -57766,7 +57768,7 @@ do
 
 	local farmSprouts
 
-	farmSprouts = function()
+	farmSprouts = stackSafeSteps(function()
 		local sprout, sproutType, sproutField = findSprout()
 
 		if not sprout and not (not cfg.sprouts.plant or not cfg.sprouts.amount or not (not not (cfg.sprouts.left > 0) and (cfg.autofarm.field1 ~= "Mountain Top Field" or not tracked.mondo) and (cfg.autofarm.field1 ~= "Coconut Field" or mobCooldown(monsterSpawners.CoconutCrab)) and (not cfg.sprouts.plantday and not cfg.sprouts.plantnight or not ((not cfg.sprouts.plantnight or not (Lighting.ClockTime >= 19 or Lighting.ClockTime <= 5)) and (not cfg.sprouts.plantday or not (Lighting.ClockTime < 19) or not (Lighting.ClockTime > 5)))))) then
@@ -57809,7 +57811,7 @@ do
 					end
 
 					if sproutCount < countSprouts() then
-						farmSprouts()
+						return stackRetry, table.pack()
 					end
 				end
 			end
@@ -57911,11 +57913,11 @@ do
 				end
 			end
 		end
-	end
+	end)
 
 	local killCommando
 
-	killCommando = function()
+	killCommando = stackSafeSteps(function()
 		if toyUse.time.commando then
 			local commando = toyUse.time.commando
 			if os.clock() - commando < 600 then
@@ -57970,8 +57972,7 @@ do
 
 			if getHumanoid().Health ~= 0 then
 				if canKillCommando then
-					killCommando()
-					return
+					return stackRetry, table.pack()
 				end
 				local now = os.clock()
 
@@ -57998,7 +57999,7 @@ do
 				end
 
 				if v131 then
-					killCommando()
+					return stackRetry, table.pack()
 				end
 
 				return
@@ -58254,7 +58255,7 @@ do
 			end
 			break
 		end
-	end
+	end)
 
 	local function killMondo(v126, v127)
 		local mondo = tracked.mondo
@@ -58524,7 +58525,7 @@ do
 			end
 		end
 
-		v127 = function()
+		v127 = stackSafeSteps(function()
 			local combat = cfg.combat
 			local bees = state.bees
 
@@ -58567,8 +58568,7 @@ do
 
 					if not v131 then
 						toyUse.time.kingbeetle = os.clock()
-						v127()
-						return
+						return stackRetry, table.pack()
 					end
 
 					local vector2 = Vector3.new(132, 5, 160)
@@ -58624,8 +58624,7 @@ do
 					if getHumanoid().Health == 0 or os.clock() - now2 >= 300 then
 						toyUse.time.kingbeetle = os.clock()
 						state.stopfasttween = nil
-						v127()
-						return
+						return stackRetry, table.pack()
 					end
 
 					local options = {
@@ -58723,8 +58722,7 @@ do
 						end
 
 						toyUse.time.tunnelbear = os.clock()
-						v127()
-						return
+						return stackRetry, table.pack()
 					end
 
 					state.stopfasttween = true
@@ -58784,8 +58782,7 @@ do
 					if getHumanoid().Health == 0 or os.clock() - now >= 150 then
 						toyUse.time.tunnelbear = os.clock()
 						state.stopfasttween = nil
-						v127()
-						return
+						return stackRetry, table.pack()
 					end
 
 					local options = {
@@ -58863,8 +58860,7 @@ do
 
 						if not v131 then
 							toyUse.time.crab = os.clock()
-							v127()
-							return
+							return stackRetry, table.pack()
 						end
 
 						local v133 = nil
@@ -58937,8 +58933,7 @@ do
 						if getHumanoid().Health == 0 then
 							toyUse.time.crab = os.clock()
 							state.stopfasttween = nil
-							v127()
-							return
+							return stackRetry, table.pack()
 						end
 					else
 						local vector2 = Vector3.new(-258, 106, 483)
@@ -58983,8 +58978,7 @@ do
 
 						if not v131 then
 							toyUse.time.crab = os.clock()
-							v127()
-							return
+							return stackRetry, table.pack()
 						end
 
 						state.stopfasttween = true
@@ -59035,8 +59029,7 @@ do
 						if not ok2 then
 							toyUse.time.crab = os.clock()
 							state.stopfasttween = nil
-							v127()
-							return
+							return stackRetry, table.pack()
 						end
 					end
 
@@ -59125,8 +59118,7 @@ do
 							end
 
 							if exitTo ~= 1 then
-								v127()
-								return
+								return stackRetry, table.pack()
 							end
 						end
 					end
@@ -59194,8 +59186,7 @@ do
 
 							if not field or not availableFields[field.Name] then
 								tracked[v131][k] = nil
-								v127()
-								return
+								return stackRetry, table.pack()
 							end
 
 							reportStatus(3)
@@ -59324,12 +59315,10 @@ do
 						if exitTo3 ~= 1 then
 							if exitTo3 == 2 then
 								tracked.windy[k] = nil
-								v127()
-								return
+								return stackRetry, table.pack()
 							end
 
-							v127()
-							return
+							return stackRetry, table.pack()
 						end
 
 						if v130(field2) then
@@ -59426,7 +59415,7 @@ do
 					end
 				end
 			end
-		end
+		end)
 
 		local function v131(v132, v133)
 			local spawner = monsterSpawners[v132]
@@ -61971,7 +61960,7 @@ do
 
 	local rbcAmuletCheck
 
-	rbcAmuletCheck = function()
+	rbcAmuletCheck = stackSafeSteps(function()
 		local rewardsPopUp = localPlayer.PlayerGui.ScreenGui.RewardsPopUp
 
 		if not rbc.frame.Visible and rewardsPopUp.Visible then
@@ -62434,7 +62423,7 @@ do
 			end
 
 			if not (not cfg.rbc.enabled and not (not visible and not (not rbc.challenge.Visible or not (rbc.challenge.Position.X.Scale < 0.9)))) then
-				rbcAmuletCheck()
+				return stackRetry, table.pack()
 			end
 		elseif not (not rbc.challenge.Visible or not (rbc.challenge.Position.X.Scale < 0.9)) then
 			if not rbc.disableusedrives and not (not cfg.rbc.usedrives.Blue and not cfg.rbc.usedrives.Red and not cfg.rbc.usedrives.White and not cfg.rbc.usedrives.Glitched) then
@@ -63055,13 +63044,12 @@ do
 			rbc.activeColorWasBoosted = nil
 
 			if exitTo2 ~= 1 then
-				rbcAmuletCheck()
-				return
+				return stackRetry, table.pack()
 			end
 
 			if cfg.rbc.enabled then
 				task.wait(0.2)
-				rbcAmuletCheck()
+				return stackRetry, table.pack()
 			end
 		elseif not (not inventory:Has({ ["Robo Pass"] = 1 }, true) and not inventory:Has({ Cog = 1 })) then
 			if rbc.disableroundend then
@@ -63263,7 +63251,7 @@ do
 
 				if rbc.frame.Visible then
 					rbc.disableusedrives = nil
-					rbcAmuletCheck()
+					return stackRetry, table.pack()
 				end
 			end
 		elseif not cfg.rbc.buypass or not (state.bees >= 30) then
@@ -63288,13 +63276,13 @@ do
 					inventory.time.Ticket = nil
 					rbc.pass = os.clock()
 					task.wait(0.2)
-					rbcAmuletCheck()
+					return stackRetry, table.pack()
 				end
 			elseif not (not cfg.rbc.mask and not cfg.rbc.tool) then
 				rbc.DefaultMask()
 			end
 		end
-	end
+	end)
 
 	local function findPartyMob(targetField)
 		local partyMobTrackers = {
@@ -63334,7 +63322,7 @@ do
 
 	local doRoboParty
 
-	doRoboParty = function()
+	doRoboParty = stackSafeSteps(function()
 		local partyMob = findPartyMob()
 
 		if partyMob then
@@ -63420,10 +63408,10 @@ do
 					RunService.Heartbeat:Wait()
 				end
 
-				doRoboParty()
+				return stackRetry, table.pack()
 			end
 		end
-	end
+	end)
 
 	remoteData = {
 		default = {
@@ -68998,3 +68986,4 @@ Are you sure you want to enable it?]])
 		end
 	end
 end
+
